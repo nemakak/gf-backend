@@ -2157,10 +2157,18 @@ app.post('/api/admin/products/action', async (req, res) => {
 
 app.get('/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
 
-cron.schedule('0 */2 * * *', () => { refreshCatalog(); });
-cron.schedule('0 */5 * * *', () => { checkBrokenProducts(); });
-cron.schedule('0 4 * * *', () => { autoCleanupIrrelevant(); });
-cron.schedule('* * * * *', async () => {
+// === КРОНЫ (урезаны чтобы не жечь часы Render) ===
+// Пополнение каталога: раз в сутки в 3:00 ночи
+cron.schedule('0 3 * * *', () => { refreshCatalog(); });
+
+// Проверка битых: раз в неделю (вс 4:00)
+cron.schedule('0 4 * * 0', () => { checkBrokenProducts(); });
+
+// Автоочистка: раз в сутки в 5:00
+cron.schedule('0 5 * * *', () => { autoCleanupIrrelevant(); });
+
+// Отложенные рассылки: раз в 10 минут (вместо каждую минуту)
+cron.schedule('*/10 * * * *', async () => {
   try {
     const r = await pool.query(`SELECT id, text, photo_file_id FROM scheduled_broadcasts WHERE sent = FALSE AND run_at <= NOW() LIMIT 5`);
     for (const row of r.rows) {
