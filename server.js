@@ -275,7 +275,7 @@ function guessCategory(name) {
 app.post('/api/auth', async (req, res) => {
   const { initData, refCode } = req.body;
   const tgUser = verifyTelegramInitData(initData);
-  if (!tgUser) { logError('auth', 'Unauthorized'); return res.status(401).json({ error: 'Unauthorized' }); }
+  if (!tgUser) { return res.status(401).json({ error: 'Unauthorized' }); }
   const { id: tgId, first_name, username, photo_url } = tgUser;
   try {
     let startBalance = Number(await getSetting('start_balance', '2'));
