@@ -1537,7 +1537,7 @@ async function handleCallback(cb) {
       '🔄 <b>Пополнить каталог</b>\n\nЧто тянем из WB?',
       { inline_keyboard: [
         [{ text: '🌍 Все категории', callback_data: 'adm_rc_all' }],
-        [{ text: '🍂 Только Осень', callback_data: 'adm_rc_autumn' }],
+        [{ text: '❄️ Только Зима', callback_data: 'adm_rc_winter' }],
         [{ text: '👕 Только Верх', callback_data: 'adm_rc_top' }],
         [{ text: '👖 Только Низ', callback_data: 'adm_rc_bottom' }],
         [{ text: '🧥 Только Верхняя одежда', callback_data: 'adm_rc_outerwear' }],
@@ -1548,7 +1548,7 @@ async function handleCallback(cb) {
   }
   if (data.startsWith('adm_rc_')) {
     const cat = data.replace('adm_rc_', '');
-    const catLabels = { all: 'все категории', autumn: 'Осень', top: 'Верх', bottom: 'Низ', outerwear: 'Верхняя одежда', suit: 'Костюмы', dress: 'Платья' };
+        const catLabels = { all: 'все категории', winter: 'Зима', top: 'Верх', bottom: 'Низ', outerwear: 'Верхняя одежда', suit: 'Костюмы', dress: 'Платья' };
     await editMessage(chatId, messageId, `🔄 <b>Пополняю «${catLabels[cat] || cat}»…</b>\n\nЭто займёт до 1–2 минут.`, catBack);
     try {
       const result = await refreshCatalog(cat === 'all' ? 'all' : cat);
