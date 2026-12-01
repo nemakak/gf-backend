@@ -262,7 +262,9 @@ async function fetchWBProductInfo(wbId) {
 
 function guessCategory(name) {
   const n = (name || '').toLowerCase();
-  if (/(осенн|демисезон|пальто|тренч|пуховик|дубленка|кожанк|бомбер|ветровка)/.test(n)) return 'autumn';
+  // Ищем зимние вещи
+  if (/(зим|пуховик|шуба|дубленка|парка|снегоступ|валенк|термобелье)/.test(n)) return 'winter';
+  
   if (/(пальто|тренч|пуховик|шуба|плащ|ветровка|бомбер|дубленка|кожанк|куртк|жилет)/.test(n)) return 'outerwear';
   if (/(костюм|комплект)/.test(n)) return 'suit';
   if (/(платье|сарафан|юбка)/.test(n)) return 'dress';
