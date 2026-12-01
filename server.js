@@ -857,7 +857,7 @@ async function cropGarmentByCategory(imageUrl, category) {
     bottom:    { start: 0.30, end: 1.00 },  // убираем голову и грудь сверху
     top:       { start: 0.00, end: 0.55 },  // убираем ноги снизу
     outerwear: { start: 0.00, end: 0.55 },  // убираем ноги снизу
-    autumn:    { start: 0.00, end: 0.55 },  // убираем ноги снизу
+    winter:    { start: 0.00, end: 0.55 },  // убираем ноги снизу
   };
 
   const crop = CROPS[category];
