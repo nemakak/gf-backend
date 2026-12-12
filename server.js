@@ -86,6 +86,7 @@ const ACHIEVEMENTS = {
     await pool.query(`CREATE INDEX IF NOT EXISTS product_views_user_idx ON product_views (user_id, viewed_at DESC);`);
     await pool.query(`CREATE TABLE IF NOT EXISTS one_time_shown (tg_id BIGINT PRIMARY KEY, shown_at TIMESTAMPTZ DEFAULT NOW());`);
     await pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS source_url TEXT;`);
+    await pool.query(`UPDATE users SET balance = balance + own_tries, own_tries = 0 WHERE own_tries > 0;`);
     console.log('[init] ok');
   } catch (e) { console.error('[init]', e.message); }
 })();
@@ -1024,15 +1025,34 @@ app.post('/api/tryon', async (req, res) => {
     res.json({ success: false, error: 'Что-то пошло не так.' });
   }
 });
+// Артикул из чего угодно: ссылка, ссылка с текстом вокруг или просто цифры
+function parseWbId(text) {
+  const t = String(text || '');
+  const m = t.match(/catalog\/(\d{5,12})/i) || t.match(/[?&]nm=(\d{5,12})/i) || t.match(/(?<!\d)(\d{6,12})(?!\d)/);
+  return m ? Number(m[1]) : null;
+}
+
+// Ищем, на каком сервере WB лежит фото (у новых артикулов номер сервера больше 18)
+async function findWbImage(id) {
+  const path = `vol${Math.floor(id / 100000)}/part${Math.floor(id / 1000)}/${id}/images/big/1.webp`;
+  const urls = [primaryImageUrl(id), ...Array.from({ length: 40 }, (_, i) => `https://basket-${String(i + 1).padStart(2, '0')}.wbbasket.ru/${path}`)];
+  try {
+    return await Promise.any(urls.map(async (url) => {
+      const r = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(8000) });
+      if (!r.ok) throw new Error('нет');
+      return url;
+    }));
+  } catch { return null; }
+}
+
 app.post('/api/tryon-by-link', async (req, res) => {
   const { initData, humanImg, wbLink } = req.body;
   const tgUser = verifyTelegramInitData(initData);
   if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
   const tgId = tgUser.id;
   if (!humanImg || !wbLink) return res.status(400).json({ error: 'Нужно фото и ссылка' });
-  const ids = extractWbIds(wbLink);
-  if (!ids.length) return res.status(400).json({ error: 'Не нашёл артикул' });
-  const wbId = ids[0];
+  const wbId = parseWbId(wbLink);
+  if (!wbId) return res.status(400).json({ error: 'Не нашёл артикул. Вставь ссылку или цифры артикула' });
   try {
     if (await checkAbuse(tgId)) return res.status(403).json({ error: 'Заблокировано' });
     const u = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
@@ -1040,9 +1060,11 @@ app.post('/api/tryon-by-link', async (req, res) => {
     const user = u.rows[0];
     if (user.is_banned) return res.status(403).json({ error: 'Заблокированы' });
     const hasUnlimited = user.unlimited_until && new Date(user.unlimited_until) > new Date();
-    if (!hasUnlimited && (user.own_tries || 0) <= 0) return res.status(402).json({ error: 'Нет попыток своих товаров' });
+    const subActive = user.sub_tries_left > 0 && user.sub_expires_at && new Date(user.sub_expires_at) > new Date();
+    if (!hasUnlimited && user.balance <= 0 && !subActive) return res.status(402).json({ error: 'Нет попыток' });
     const info = await fetchWBProductInfo(wbId);
-    const garmentUrl = primaryImageUrl(wbId);
+    const garmentUrl = await findWbImage(wbId);
+    if (!garmentUrl) return res.json({ success: false, error: 'Не нашёл фото этого товара. Проверь артикул' });
     const productName = info?.name || `Товар ${wbId}`;
         const { url: resultUrl, model } = await runFalTryon({ humanImg, garmentUrl, category: 'all' });
     await logGeneration(tgId, model, !!resultUrl, null);
@@ -1052,7 +1074,7 @@ app.post('/api/tryon-by-link', async (req, res) => {
         error: 'Не удалось создать примерку. Попробуй другое фото (чёткое, в полный рост) или выбери другой товар.',
       });
     }
-    if (!hasUnlimited) await pool.query('UPDATE users SET own_tries = own_tries - 1 WHERE tg_id = $1', [tgId]);
+    if (!hasUnlimited) await pool.query(subActive ? 'UPDATE users SET sub_tries_left = GREATEST(0, sub_tries_left - 1) WHERE tg_id = $1' : 'UPDATE users SET balance = GREATEST(0, balance - 1) WHERE tg_id = $1', [tgId]);
     await pool.query(`INSERT INTO tryon_history (user_id, product_wb_id, product_name, product_image, result_url, is_mock) VALUES ($1,$2,$3,$4,$5,$6)`, [tgId, wbId, productName, garmentUrl, resultUrl, false]);
     await giveAchievement(tgId, 'own_product');
     try {
@@ -1458,8 +1480,6 @@ function userActionsKeyboard(tgId, isBanned = false, isAdmin = false) {
       [{ text: '🎁 +25', callback_data: `usr_add_25_${tgId}` }, { text: '🎁 +50', callback_data: `usr_add_50_${tgId}` }],
       [{ text: '➖ −5', callback_data: `usr_sub_5_${tgId}` }, { text: '➖ −10', callback_data: `usr_sub_10_${tgId}` }, { text: '➖ −25', callback_data: `usr_sub_25_${tgId}` }],
       [{ text: '✏️ Своё число', callback_data: `usr_add_custom_${tgId}` }],
-      [{ text: '📦 +5 своих', callback_data: `usr_addown_5_${tgId}` }, { text: '📦 −5 своих', callback_data: `usr_subown_5_${tgId}` }],
-      [{ text: '📦 Своё число', callback_data: `usr_addown_custom_${tgId}` }],
       [{ text: '♾ 24ч', callback_data: `usr_unlimit_${tgId}` }, { text: '❌ Снять', callback_data: `usr_unlimit_off_${tgId}` }],
       [{ text: '📝 Заметки', callback_data: `usr_notes_${tgId}` }],
       [{ text: isAdmin ? '❌ Снять админа' : '💎 Сделать админом', callback_data: isAdmin ? `usr_admin_off_${tgId}` : `usr_admin_on_${tgId}` }],
@@ -1770,7 +1790,7 @@ async function showUserCard(chatId, messageId, tgId, toast = null) {
     text += `\n🆔 <code>${u.tg_id}</code>`;
     if (u.is_admin) text += ` 👑`;
     if (u.is_banned) text += `\n🚫 Забанен: ${u.ban_reason || '—'}`;
-    text += `\n\n✨ Обычных: <b>${u.balance}</b>\n📦 Своих: <b>${u.own_tries}</b>\n🎨 Примерок: <b>${u.total_tryons}</b>\n`;
+    text += `\n\n✨ Обычных: <b>${u.balance}</b>\n🎨 Примерок: <b>${u.total_tryons}</b>\n`;
     text += `❤️ Избранное: <b>${u.fav_cnt}</b>\n🔥 Стрик: <b>${u.streak_days || 0}</b> дн.\n`;
     text += `💰 Потратил: <b>$${Number(u.spent_usd).toFixed(2)}</b>\n`;
     text += `💎 Оплатил: <b>${u.stars_paid}</b>⭐️`;
