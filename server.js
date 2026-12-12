@@ -72,7 +72,12 @@ const ACHIEVEMENTS = {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_days INT DEFAULT 0;`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_streak_date DATE;`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily_bonus DATE;`);
-    await pool.query(`ALTER TABLE users ALTER COLUMN balance SET DEFAULT 2;`);
+    await pool.query(`ALTER TABLE users ALTER COLUMN balance SET DEFAULT 0;`);
+    // старым юзерам стартовый код недоступен (они уже получали 2 примерки)
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS starter_used BOOLEAN NOT NULL DEFAULT TRUE;`);
+    await pool.query(`ALTER TABLE users ALTER COLUMN starter_used SET DEFAULT FALSE;`);
+    await pool.query(`ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'bonus';`);
+    await pool.query(`ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS owner TEXT;`);
     await pool.query(`CREATE TABLE IF NOT EXISTS favorites (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, product_id BIGINT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(user_id, product_id));`);
     await pool.query(`CREATE TABLE IF NOT EXISTS achievements (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, code TEXT NOT NULL, earned_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(user_id, code));`);
     await pool.query(`CREATE TABLE IF NOT EXISTS gifts (id SERIAL PRIMARY KEY, from_tg_id BIGINT NOT NULL, to_tg_id BIGINT, gift_code TEXT UNIQUE NOT NULL, tries INT NOT NULL DEFAULT 0, stars INT NOT NULL DEFAULT 0, claimed BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW(), claimed_at TIMESTAMPTZ);`);
@@ -302,14 +307,13 @@ app.post('/api/auth', async (req, res) => {
           if (inv.rows.length) inviterId = parsed;
         }
       }
-      const initialBalance = startBalance;
+      const initialBalance = 0;
       const ins = await pool.query(
         `INSERT INTO users (tg_id, username, first_name, photo_url, balance, own_tries, sub_active, ref_by, last_active, streak_days, last_streak_date, last_daily_bonus)
          VALUES ($1,$2,$3,$4,$5,0,FALSE,$6,NOW(),1,CURRENT_DATE,CURRENT_DATE) RETURNING *`,
         [tgId, username || null, first_name || null, photo_url || null, initialBalance, inviterId]);
       user = ins.rows[0];
       streakDays = 1;
-      dailyBonus = dailyBonusTries;
     } else {
       user = existing.rows[0];
       if (user.is_banned) return res.status(403).json({ error: 'Banned', reason: user.ban_reason || 'Нарушение правил' });
@@ -1238,22 +1242,37 @@ app.post('/api/redeem-promo', async (req, res) => {
   const tgId = tgUser.id;
   const cleanCode = String(code || '').trim().toUpperCase();
   if (!cleanCode) return res.status(400).json({ error: 'Введите промокод' });
+  let db;
+  const fail = async (status, error) => { await db.query('ROLLBACK'); return res.status(status).json({ error }); };
   try {
-    const promo = await pool.query(`SELECT * FROM promo_codes WHERE code = $1 AND is_active = TRUE AND (expires_at IS NULL OR expires_at > NOW())`, [cleanCode]);
-    if (!promo.rows.length) return res.status(404).json({ error: 'Промокод не найден' });
-    const p = promo.rows[0];
-    if (p.used_count >= p.max_uses) return res.status(400).json({ error: 'Не действует' });
-    const used = await pool.query('SELECT 1 FROM promo_uses WHERE code = $1 AND tg_id = $2', [cleanCode, tgId]);
-    if (used.rows.length) return res.status(400).json({ error: 'Уже использовали' });
-    await pool.query('INSERT INTO promo_uses (code, tg_id) VALUES ($1, $2)', [cleanCode, tgId]);
-    await pool.query('UPDATE promo_codes SET used_count = used_count + 1 WHERE code = $1', [cleanCode]);
-    if (p.unlimited) {
-      await pool.query('UPDATE users SET unlimited_until = $1 WHERE tg_id = $2', [new Date(Date.now() + 86400000), tgId]);
-      return res.json({ success: true, tries: 0, unlimited: true });
+    db = await pool.connect();
+    await db.query('BEGIN');
+    // блокируем юзера, чтобы два быстрых нажатия не активировали код дважды
+    const u = await db.query('SELECT starter_used FROM users WHERE tg_id = $1 FOR UPDATE', [tgId]);
+    if (!u.rows.length) return await fail(404, 'Открой приложение заново');
+    const pr = await db.query(`SELECT * FROM promo_codes WHERE code = $1 AND is_active = TRUE AND (expires_at IS NULL OR expires_at > NOW()) FOR UPDATE`, [cleanCode]);
+    if (!pr.rows.length) return await fail(404, 'Промокод не найден или истёк');
+    const p = pr.rows[0];
+    if (p.used_count >= p.max_uses) return await fail(400, 'Лимит активаций закончился');
+    const used = await db.query('SELECT 1 FROM promo_uses WHERE code = $1 AND tg_id = $2', [cleanCode, tgId]);
+    if (used.rows.length) return await fail(400, 'Ты уже активировала этот код');
+    const isStarter = p.category === 'start' || p.category === 'blogger';
+    if (isStarter) {
+      const prev = await db.query(`SELECT 1 FROM promo_uses pu JOIN promo_codes pc ON pc.code = pu.code WHERE pu.tg_id = $1 AND pc.category IN ('start','blogger')`, [tgId]);
+      if (u.rows[0].starter_used || prev.rows.length) return await fail(400, 'Стартовые примерки уже получены');
+      await db.query('UPDATE users SET starter_used = TRUE WHERE tg_id = $1', [tgId]);
     }
-    await pool.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [p.tries, tgId]);
-    res.json({ success: true, tries: p.tries, unlimited: false });
-  } catch { res.status(500).json({ error: 'Server error' }); }
+    await db.query('INSERT INTO promo_uses (code, tg_id) VALUES ($1, $2)', [cleanCode, tgId]);
+    await db.query('UPDATE promo_codes SET used_count = used_count + 1 WHERE code = $1', [cleanCode]);
+    if (p.unlimited) await db.query('UPDATE users SET unlimited_until = $1 WHERE tg_id = $2', [new Date(Date.now() + 86400000), tgId]);
+    else await db.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [p.tries, tgId]);
+    await db.query('COMMIT');
+    res.json({ success: true, tries: p.unlimited ? 0 : p.tries, unlimited: !!p.unlimited });
+  } catch (e) {
+    await db?.query('ROLLBACK').catch(() => {});
+    logError('redeem-promo', e.message);
+    res.status(500).json({ error: 'Server error' });
+  } finally { db?.release(); }
 });
 
 app.post('/api/idea', async (req, res) => {
@@ -1396,7 +1415,6 @@ function massMenuKeyboard() {
 function globalsKeyboard(streakEnabled) {
   return {
     inline_keyboard: [
-      [{ text: '🎁 Стартовый баланс', callback_data: 'adm_set_start' }],
       [{ text: '📅 Ежедневный бонус', callback_data: 'adm_set_daily' }],
       [{ text: '🔥 Награда за стрик', callback_data: 'adm_set_streak' }],
       [{ text: streakEnabled ? '🔥 Стрик: ВКЛ ✅' : '🔥 Стрик: ВЫКЛ ❌', callback_data: 'adm_toggle_streak' }],
@@ -1409,8 +1427,10 @@ function globalsKeyboard(streakEnabled) {
 function promoMenuKeyboard() {
   return {
     inline_keyboard: [
-      [{ text: '➕ Свой промокод', callback_data: 'adm_promo_custom' }],
-      [{ text: '⚡ +2', callback_data: 'adm_promo_quick_2' }, { text: '⚡ +5', callback_data: 'adm_promo_quick_5' }],
+      [{ text: '🌱 Стартовый', callback_data: 'adm_pc_start' }, { text: '🎁 Бонусный', callback_data: 'adm_pc_bonus' }],
+      [{ text: '🎤 Блогерский', callback_data: 'adm_pc_blogger' }, { text: '🎄 Праздничный', callback_data: 'adm_pc_holiday' }],
+      [{ text: '📈 Блогеры', callback_data: 'adm_promo_bloggers' }],
+      [{ text: '⚡ +5', callback_data: 'adm_promo_quick_5' }],
       [{ text: '⚡ +10', callback_data: 'adm_promo_quick_10' }, { text: '⚡ +20', callback_data: 'adm_promo_quick_20' }],
       [{ text: '♾ Безлимит 24ч', callback_data: 'adm_promo_quick_unlimited' }],
       [{ text: '📋 Список', callback_data: 'adm_promo_list' }],
@@ -1517,7 +1537,7 @@ async function handleCallback(cb) {
     const sr = await getSetting('streak_reward_own', '3');
     const rb = await getSetting('ref_bonus', '1');
     const otm = await getSetting('one_time_message', '');
-    return editMessage(chatId, messageId, `⚙️ <b>Настройки</b>\n\n🎁 Стартовый: <b>${sb}</b>\n📅 Ежедневный: <b>${db}</b>\n🔥 Стрик: <b>${streakEnabled ? 'ВКЛ' : 'ВЫКЛ'}</b>\n   Награда: <b>${sr}</b> своих\n👥 Реферал: <b>${rb}</b>\n📩 Одноразовое: ${otm ? '<i>задано</i>' : '<i>пусто</i>'}`, globalsKeyboard(streakEnabled));
+    return editMessage(chatId, messageId, `⚙️ <b>Настройки</b>\n\n📅 Ежедневный: <b>${db}</b>\n🔥 Стрик: <b>${streakEnabled ? 'ВКЛ' : 'ВЫКЛ'}</b>\n   Награда: <b>${sr}</b> своих\n👥 Реферал: <b>${rb}</b>\n📩 Одноразовое: ${otm ? '<i>задано</i>' : '<i>пусто</i>'}`, globalsKeyboard(streakEnabled));
   }
   if (['adm_set_start','adm_set_daily','adm_set_streak','adm_set_ref','adm_set_otm'].includes(data)) {
     const key = data === 'adm_set_start' ? 'start_balance' : data === 'adm_set_daily' ? 'daily_bonus' : data === 'adm_set_streak' ? 'streak_reward_own' : data === 'adm_set_ref' ? 'ref_bonus' : 'one_time_message';
@@ -1721,9 +1741,14 @@ async function handleCallback(cb) {
   if (data === 'adm_cleanup') { try { const r = await pool.query('SELECT deleted_count FROM cleanup_old_products()'); return editMessage(chatId, messageId, `🧹 Удалено: <b>${r.rows[0].deleted_count}</b>`, catBack); } catch (e) { return editMessage(chatId, messageId, '❌ ' + e.message, catBack); } }
 
   if (data === 'adm_promo') return editMessage(chatId, messageId, '🎟 <b>Промокоды</b>', promoMenuKeyboard());
-  if (data === 'adm_promo_custom') { awaitingPromoCustom.set(userId, { step: 'code' }); return editMessage(chatId, messageId, '🎟 Код:', { inline_keyboard: [[{ text: '❌', callback_data: 'adm_promo' }]] }); }
+  if (data.startsWith('adm_pc_')) { awaitingPromoCustom.set(userId, { step: 'code', category: data.replace('adm_pc_', '') }); return editMessage(chatId, messageId, '🎟 Придумай код (латиница и цифры):', { inline_keyboard: [[{ text: '❌', callback_data: 'adm_promo' }]] }); }
+  if (data === 'adm_promo_bloggers') {
+    const r = await pool.query(`SELECT pc.owner, COUNT(pu.tg_id)::int AS came, COUNT(pu.tg_id) FILTER (WHERE EXISTS (SELECT 1 FROM payments p WHERE p.tg_id = pu.tg_id))::int AS paid FROM promo_codes pc LEFT JOIN promo_uses pu ON pu.code = pc.code WHERE pc.category = 'blogger' GROUP BY pc.owner ORDER BY came DESC`);
+    const m = r.rows.map(x => `${String(x.owner || '—').replace(/</g, '&lt;')}: пришло <b>${x.came}</b>, купили <b>${x.paid}</b>`).join('\n') || 'Пока нет блогерских кодов';
+    return editMessage(chatId, messageId, `📈 <b>Блогеры</b>\n\n${m}`, { inline_keyboard: [[{ text: '←', callback_data: 'adm_promo' }]] });
+  }
   if (data.startsWith('adm_promo_quick_')) { const type = data.replace('adm_promo_quick_', ''); const code = randomCode(); let tries = 0, unlimited = false; if (type === 'unlimited') unlimited = true; else tries = Number(type); await pool.query(`INSERT INTO promo_codes (code, tries, unlimited, max_uses, is_active, label) VALUES ($1,$2,$3,1000,TRUE,$4)`, [code, tries, unlimited, unlimited ? 'Безлимит' : `+${tries}`]); return editMessage(chatId, messageId, `✅ <code>${code}</code>`, { inline_keyboard: [[{ text: '🎟', callback_data: 'adm_promo' }]] }); }
-  if (data === 'adm_promo_list') { const r = await pool.query(`SELECT code, tries, unlimited, used_count, max_uses, is_active FROM promo_codes ORDER BY created_at DESC LIMIT 20`); if (!r.rows.length) return editMessage(chatId, messageId, 'Пусто', backKb); let m = `🎟 <b>Промокоды</b>\n\n`; for (const p of r.rows) m += `<code>${p.code}</code> · ${p.unlimited ? '💎' : '+' + p.tries} · ${p.used_count}/${p.max_uses}${p.is_active ? '' : ' ⛔'}\n`; return editMessage(chatId, messageId, m, { inline_keyboard: [[{ text: '←', callback_data: 'adm_promo' }]] }); }
+  if (data === 'adm_promo_list') { const r = await pool.query(`SELECT code, category, tries, unlimited, used_count, max_uses, is_active FROM promo_codes ORDER BY created_at DESC LIMIT 20`); if (!r.rows.length) return editMessage(chatId, messageId, 'Пусто', backKb); let m = `🎟 <b>Промокоды</b>\n\n`; for (const p of r.rows) m += `<code>${p.code}</code> · ${{ start: '🌱', bonus: '🎁', blogger: '🎤', holiday: '🎄' }[p.category] || ''} ${p.unlimited ? '💎' : '+' + p.tries} · ${p.used_count}/${p.max_uses}${p.is_active ? '' : ' ⛔'}\n`; return editMessage(chatId, messageId, m, { inline_keyboard: [[{ text: '←', callback_data: 'adm_promo' }]] }); }
   if (data === 'adm_promo_delete') { const r = await pool.query(`SELECT code FROM promo_codes WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 10`); if (!r.rows.length) return editMessage(chatId, messageId, 'Активных нет', backKb); const btns = r.rows.map(p => [{ text: '❌ ' + p.code, callback_data: 'adm_promodel_' + p.code }]); btns.push([{ text: '←', callback_data: 'adm_promo' }]); return editMessage(chatId, messageId, 'Удалить:', { inline_keyboard: btns }); }
   if (data.startsWith('adm_promodel_')) { const code = data.replace('adm_promodel_', ''); await pool.query('UPDATE promo_codes SET is_active = FALSE WHERE code = $1', [code]); return editMessage(chatId, messageId, `✅ Деактивирован`, { inline_keyboard: [[{ text: '←', callback_data: 'adm_promo' }]] }); }
 
@@ -1879,12 +1904,43 @@ async function handleProductAction(msg) {
   return true;
 }
 async function handlePromoCustom(msg) {
-  if (!awaitingPromoCustom.has(msg.from.id)) return false;
-  const state = awaitingPromoCustom.get(msg.from.id);
+  const uid = msg.from.id;
+  if (!awaitingPromoCustom.has(uid)) return false;
+  const st = awaitingPromoCustom.get(uid);
   const text = msg.text.trim();
-  if (state.step === 'code') { const code = text.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20); if (!code) { await sendMessage(msg.chat.id, '❌ Пусто'); return true; } const dup = await pool.query('SELECT 1 FROM promo_codes WHERE code = $1', [code]); if (dup.rows.length) { await sendMessage(msg.chat.id, '❌ Занят'); return true; } state.code = code; state.step = 'tries'; awaitingPromoCustom.set(msg.from.id, state); await sendMessage(msg.chat.id, 'Сколько попыток? (или <code>unlimited</code>):'); return true; }
-  if (state.step === 'tries') { let tries = 0, unlimited = false; if (text.toLowerCase() === 'unlimited') unlimited = true; else { tries = Number(text); if (!Number.isFinite(tries) || tries <= 0) { await sendMessage(msg.chat.id, '❌ > 0'); return true; } } state.tries = tries; state.unlimited = unlimited; state.step = 'max_uses'; awaitingPromoCustom.set(msg.from.id, state); await sendMessage(msg.chat.id, 'Лимит активаций (0 = ∞):'); return true; }
-  if (state.step === 'max_uses') { const maxUses = Number(text); if (!Number.isFinite(maxUses) || maxUses < 0) { await sendMessage(msg.chat.id, '❌ ≥ 0'); return true; } await pool.query(`INSERT INTO promo_codes (code, tries, unlimited, max_uses, is_active, label) VALUES ($1,$2,$3,$4,TRUE,$5)`, [state.code, state.tries, state.unlimited, maxUses === 0 ? 999999 : maxUses, state.unlimited ? 'Безлимит' : `+${state.tries}`]); awaitingPromoCustom.delete(msg.from.id); await sendMessage(msg.chat.id, `✅ <code>${state.code}</code>`, { inline_keyboard: [[{ text: '🎟', callback_data: 'adm_promo' }]] }); return true; }
+  const say = async (t, kb) => { await sendMessage(msg.chat.id, t, kb); return true; };
+  if (text.startsWith('/')) { awaitingPromoCustom.delete(uid); return false; }
+  const askTries = () => { st.step = 'tries'; return say(st.category === 'start' ? 'Сколько примерок? (обычно 2)' : 'Сколько примерок? (или <code>unlimited</code>)'); };
+  if (st.step === 'code') {
+    const code = text.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
+    if (!code) return say('❌ Только латиница и цифры');
+    if ((await pool.query('SELECT 1 FROM promo_codes WHERE code = $1', [code])).rows.length) return say('❌ Занят');
+    st.code = code;
+    if (st.category === 'blogger') { st.step = 'owner'; return say('Имя или ник блогера:'); }
+    return askTries();
+  }
+  if (st.step === 'owner') { st.owner = text.slice(0, 50); return askTries(); }
+  if (st.step === 'tries') {
+    st.unlimited = st.category !== 'start' && text.toLowerCase() === 'unlimited';
+    st.tries = st.unlimited ? 0 : Number(text);
+    if (!st.unlimited && !(Number.isInteger(st.tries) && st.tries > 0)) return say('❌ Введи число больше 0');
+    st.step = 'max'; return say('Лимит активаций (0 = без лимита):');
+  }
+  if (st.step === 'max') {
+    const n = Number(text);
+    if (!Number.isInteger(n) || n < 0) return say('❌ Число от 0');
+    st.max = n || 999999;
+    if (st.category === 'holiday') { st.step = 'date'; return say('Действует до (включительно), <code>ДД.ММ.ГГГГ</code>:'); }
+  }
+  let expires = null;
+  if (st.step === 'date') {
+    const m = text.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+    expires = m && new Date(`${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}T23:59:59+03:00`);
+    if (!expires || !(expires > new Date())) return say('❌ Нужна будущая дата, например <code>31.12.2026</code>');
+  }
+  await pool.query(`INSERT INTO promo_codes (code, tries, unlimited, max_uses, is_active, label, category, owner, expires_at) VALUES ($1,$2,$3,$4,TRUE,$5,$6,$7,$8)`, [st.code, st.tries, st.unlimited, st.max, st.unlimited ? 'Безлимит' : `+${st.tries}`, st.category, st.owner || null, expires]);
+  awaitingPromoCustom.delete(uid);
+  return say(`✅ <code>${st.code}</code>`, { inline_keyboard: [[{ text: '🎟', callback_data: 'adm_promo' }]] });
 }
 
 app.post('/api/webhook/telegram', async (req, res) => {
