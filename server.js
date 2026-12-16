@@ -7,6 +7,7 @@ import fetch from 'node-fetch';
 import { fal } from '@fal-ai/client';
 import { pool } from './db.js';
 import { refreshCatalog } from './wbParser.js';
+import { initReferrals } from './referral.js';
 
 const app = express();
 app.use(cors({ origin: (o, cb) => cb(null, true), credentials: true }));
@@ -179,6 +180,9 @@ const sendPhoto = (chatId, photo, caption = '', keyboard = null) => tgApi('sendP
 const editMessage = (chatId, messageId, text, keyboard = null) => tgApi('editMessageText', { chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', ...(keyboard ? { reply_markup: keyboard } : {}) });
 const answerCallback = (id, text = '') => tgApi('answerCallbackQuery', { callback_query_id: id, text });
 
+// 👥 Реферальная система (referral.js): таблицы, эндпоинты /api/referral/*, начисления
+const referrals = initReferrals({ app, pool, verifyTelegramInitData, sendMessage, logError, giveAchievement, FRONT_URL, BOT_NAME });
+
 async function isAdmin(tgId) {
   try { const r = await pool.query('SELECT is_admin FROM users WHERE tg_id = $1', [tgId]); return r.rows[0]?.is_admin === true; } catch { return false; }
 }
@@ -296,24 +300,23 @@ app.post('/api/auth', async (req, res) => {
     const streakEnabled = await isStreakEnabled();
 
     const existing = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
-    let user, dailyBonus = 0, streakBonus = 0, streakDays = 0, streakSecondsToday = 0;
+    let user, dailyBonus = 0, streakBonus = 0, streakDays = 0, streakSecondsToday = 0, isNewUser = false;
     const today = new Date().toISOString().slice(0, 10);
 
     if (existing.rows.length === 0) {
-      let inviterId = null;
-      if (refCode?.startsWith('ref_')) {
-        const parsed = Number(refCode.replace('ref_', ''));
-        if (parsed && parsed !== tgId) {
-          const inv = await pool.query('SELECT tg_id FROM users WHERE tg_id = $1', [parsed]);
-          if (inv.rows.length) inviterId = parsed;
-        }
-      }
-      const initialBalance = 0;
+      // 👥 реферер: из startapp (refCode) или из /start ref_ в боте; проверки — в referral.js
+      const inviterId = await referrals.resolveInviter(tgId, refCode);
+      // 🎁 бесплатная примерка при первом заходе (REF_CONFIG.FIRST_FREE_TRIES в referral.js)
+      const initialBalance = referrals.firstFreeTries();
       const ins = await pool.query(
-        `INSERT INTO users (tg_id, username, first_name, photo_url, balance, own_tries, sub_active, ref_by, last_active, streak_days, last_streak_date, last_daily_bonus)
-         VALUES ($1,$2,$3,$4,$5,0,FALSE,$6,NOW(),1,CURRENT_DATE,CURRENT_DATE) RETURNING *`,
+        `INSERT INTO users (tg_id, username, first_name, photo_url, balance, own_tries, sub_active, ref_by, last_active, streak_days, last_streak_date, last_daily_bonus, free_trial_used)
+         VALUES ($1,$2,$3,$4,$5,0,FALSE,$6,NOW(),1,CURRENT_DATE,CURRENT_DATE,TRUE) RETURNING *`,
         [tgId, username || null, first_name || null, photo_url || null, initialBalance, inviterId]);
       user = ins.rows[0];
+      isNewUser = true;
+      // приглашение в статусе «ожидает» — засчитается после первой примерки
+      if (inviterId) await referrals.register(inviterId, tgId, 'app').catch((e) => logError('referral-register', e.message));
+      referrals.notifyFirstVisit(tgId, initialBalance);
       streakDays = 1;
     } else {
       user = existing.rows[0];
@@ -375,6 +378,9 @@ app.post('/api/auth', async (req, res) => {
   user: { ...user, streak_days: streakDays, personalized: user.personalized || false, secret_bought: user.secret_bought || false },
   daily_bonus: dailyBonus,
   streak_bonus: streakBonus,
+  is_new_user: isNewUser,
+  first_free_tries: isNewUser ? referrals.firstFreeTries() : 0,
+  referral: await referrals.getSummary(tgId).catch(() => null),
   streak_enabled: streakEnabled,
   streak_seconds_today: streakSecondsToday,
   one_time_message: oneTimeMsg,
@@ -1005,15 +1011,8 @@ app.post('/api/tryon', async (req, res) => {
     if (c >= 10) await giveAchievement(tgId, 'ten_tryons');
     if (c >= 50) await giveAchievement(tgId, 'fifty_tryons');
     if (c >= 100) await giveAchievement(tgId, 'hundred');
-    if (user.ref_by && !user.ref_rewarded) {
-      const refBonus = Number(await getSetting('ref_bonus', '1'));
-      await pool.query('UPDATE users SET ref_rewarded = TRUE WHERE tg_id = $1', [tgId]);
-      await pool.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [refBonus, user.ref_by]);
-      sendMessage(user.ref_by, `🎉 Подруга сделала первую примерку! +${refBonus} попытка ✨`).catch(() => {});
-      const refCnt = await pool.query('SELECT COUNT(*)::int AS c FROM users WHERE ref_by = $1 AND ref_rewarded = TRUE', [user.ref_by]);
-      if (refCnt.rows[0].c >= 1) await giveAchievement(user.ref_by, 'first_ref');
-      if (refCnt.rows[0].c >= 3) await giveAchievement(user.ref_by, 'three_refs');
-    }
+    // 👥 первая успешная примерка приглашённого засчитывает приглашение (идемпотентно)
+    await referrals.confirmOnFirstTryon(tgId);
     res.json({ success: true, resultUrl, model });
     } catch (e) {
     const uctx = extractUserContext(initData);
@@ -1077,6 +1076,7 @@ app.post('/api/tryon-by-link', async (req, res) => {
     if (!hasUnlimited) await pool.query(subActive ? 'UPDATE users SET sub_tries_left = GREATEST(0, sub_tries_left - 1) WHERE tg_id = $1' : 'UPDATE users SET balance = GREATEST(0, balance - 1) WHERE tg_id = $1', [tgId]);
     await pool.query(`INSERT INTO tryon_history (user_id, product_wb_id, product_name, product_image, result_url, is_mock) VALUES ($1,$2,$3,$4,$5,$6)`, [tgId, wbId, productName, garmentUrl, resultUrl, false]);
     await giveAchievement(tgId, 'own_product');
+    await referrals.confirmOnFirstTryon(tgId);
     try {
       await sendPhoto(tgId, resultUrl, `✨ <b>Твоя примерка готова!</b>\n\nОткрой приложение, чтобы скачать или поделиться`,
         { inline_keyboard: [[{ text: '🛍 Открыть Style Room', web_app: { url: FRONT_URL } }]] });
@@ -1118,6 +1118,7 @@ app.post('/api/tryon-multi', async (req, res) => {
       if (r.url) await pool.query(`INSERT INTO tryon_history (user_id, product_id, product_name, result_url, is_mock) VALUES ($1,$2,$3,$4,$5)`, [tgId, r.itemId || null, r.name || null, r.url, false]);
     }
     if (success > 0) await giveAchievement(tgId, 'multi_tryon');
+    if (success > 0) await referrals.confirmOnFirstTryon(tgId);
     if (success === 0) return res.json({ success: false, error: 'Не получилось.' });
     res.json({ success: true, results, charged: success });
   } catch (e) { logError('tryon-multi', e.message); res.json({ success: false, error: 'Что-то пошло не так.' }); }
@@ -1526,10 +1527,15 @@ function randomCode(len = 6) {
 
 async function handleStart(msg) {
   const chatId = msg.chat.id;
+  // 👥 переход по t.me/bot?start=ref_123 → pending-приглашение (только для тех, кого нет в базе)
+  const payload = (msg.text || '').trim().split(/\s+/)[1] || '';
+  let invitedByFriend = false;
+  if (payload.startsWith('ref_')) invitedByFriend = await referrals.registerFromBotStart(payload, msg.from.id).catch(() => false);
   if (await isAdmin(msg.from.id)) {
     await sendMessage(chatId, '👑 <b>Админ-панель</b>', mainAdminKeyboard());
   } else {
-    await sendMessage(chatId, '✨ <b>Style Room</b> — ИИ-примерочная в Telegram.', {
+    const hello = invitedByFriend ? '\n\n🎁 Тебя пригласила подруга — жми кнопку и примерь первую вещь бесплатно!' : '';
+    await sendMessage(chatId, '✨ <b>Style Room</b> — ИИ-примерочная в Telegram.' + hello, {
       inline_keyboard: [[{ text: '🛍 Открыть', web_app: { url: FRONT_URL } }]]
     });
   }
@@ -1985,7 +1991,8 @@ app.post('/api/webhook/telegram', async (req, res) => {
     if (await handleRemoveLinksText(update.message).catch(() => false)) return res.sendStatus(200);
     if (await handleProductAction(update.message).catch(() => false)) return res.sendStatus(200);
     if (await handlePromoCustom(update.message).catch(() => false)) return res.sendStatus(200);
-    if (text === '/admin' || text === '/start' || text === '/menu') { await handleStart(update.message); return res.sendStatus(200); }
+    if (text === '/refaudit' && await isAdmin(update.message.from.id)) { await sendMessage(update.message.chat.id, await referrals.auditText().catch((e) => '❌ ' + e.message)); return res.sendStatus(200); }
+    if (text === '/admin' || text === '/start' || text === '/menu' || text.startsWith('/start ')) { await handleStart(update.message); return res.sendStatus(200); }
     if (text === '/privacy') { await sendMessage(update.message.chat.id, `📄 Политика конфиденциальности\n\nСобираем: Telegram ID, имя, @username, фото (не сохраняются).\nПередаём: только fal.ai.\nУдаление: напиши администратору.`); return res.sendStatus(200); }
     return res.sendStatus(200);
   }
