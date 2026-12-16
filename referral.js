@@ -1,0 +1,297 @@
+// ============================================================
+// referral.js — реферальная система Style Room
+// Кладётся рядом с server.js (папка gf-backend). Подключается одной
+// строкой в server.js: initReferrals({...}). Все эндпоинты — POST с initData,
+// как и остальной API проекта.
+// ============================================================
+
+// ---------- ПРАВИЛА (меняй здесь) ----------
+export const REF_CONFIG = {
+  FIRST_N: 5,               // за первых N засчитанных друзей даём награду
+  FIRST_REWARD: 1,          // ...по столько примерок за каждого
+  MILESTONE_STEP: 10,       // рубеж: каждый 10-й друг (10, 20, 30…)
+  MILESTONE_REWARD: 5,      // ...даёт столько примерок единовременно
+  FIRST_FREE_TRIES: 1,      // бесплатные примерки новому юзеру при первом заходе (0 = выключить)
+  SUSPICIOUS_PER_DAY: 10,   // если у одного реферера ≥ N засчитанных за 24ч — алерт админам
+  COST_PER_TRY_RUB: 4,      // для отчёта /refaudit (себестоимость 3–5 ₽)
+};
+
+// Сколько примерок даёт k-й засчитанный друг
+export function rewardForPosition(k) {
+  const c = REF_CONFIG;
+  if (k <= c.FIRST_N) return { amount: c.FIRST_REWARD, milestone: false };
+  if (k % c.MILESTONE_STEP === 0) return { amount: c.MILESTONE_REWARD, milestone: true };
+  return { amount: 0, milestone: false };
+}
+
+// ---------- склонения ----------
+function plural(n, one, few, many) {
+  const a = Math.abs(n) % 100, b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
+}
+const peopleWord = (n) => (n % 10 >= 1 && n % 10 <= 4 && !(n % 100 >= 11 && n % 100 <= 14)) ? 'человека' : 'человек';
+const triesWord = (n) => plural(n, 'примерка', 'примерки', 'примерок');
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, logError, giveAchievement, FRONT_URL, BOT_NAME }) {
+  const C = REF_CONFIG;
+  const openKb = { inline_keyboard: [[{ text: '🛍 Открыть Style Room', web_app: { url: FRONT_URL } }]] };
+
+  // ---------- МИГРАЦИИ (идемпотентные, выполняются при старте) ----------
+  const ready = (async () => {
+    try {
+      await pool.query(`CREATE TABLE IF NOT EXISTS referrals (
+        invited_id BIGINT PRIMARY KEY,                -- один приглашённый = один реферер
+        referrer_id BIGINT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',       -- pending | confirmed | rejected
+        position INT,                                 -- какой по счёту засчитанный друг
+        reward INT NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'app',           -- app (startapp) | bot (/start)
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        confirmed_at TIMESTAMPTZ
+      )`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS referrals_referrer_idx ON referrals (referrer_id, status)`);
+      // журнал начислений для аудита: { user_id, referrer_id, milestone, amount, created_at }
+      await pool.query(`CREATE TABLE IF NOT EXISTS referral_rewards (
+        id SERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL,                      -- приглашённый, чья примерка засчитала приглашение
+        referrer_id BIGINT NOT NULL,
+        position INT NOT NULL,
+        milestone BOOLEAN NOT NULL DEFAULT FALSE,
+        amount INT NOT NULL,
+        seen BOOLEAN NOT NULL DEFAULT FALSE,          -- показали ли уведомление внутри приложения
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id)                              -- вторая защита от двойного начисления
+      )`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS referral_rewards_ref_idx ON referral_rewards (referrer_id, created_at DESC)`);
+      // флаг «бесплатная примерка при первом заходе уже выдана»; старым юзерам = TRUE (им не выдаём)
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS free_trial_used BOOLEAN NOT NULL DEFAULT TRUE`);
+      await pool.query(`ALTER TABLE users ALTER COLUMN free_trial_used SET DEFAULT FALSE`);
+      // перенос старых рефералов (старая схема: users.ref_by / ref_rewarded), чтобы счётчики не обнулились
+      await pool.query(`INSERT INTO referrals (invited_id, referrer_id, status, position, reward, source, created_at, confirmed_at)
+        SELECT tg_id, ref_by,
+               CASE WHEN ref_rewarded THEN 'confirmed' ELSE 'pending' END,
+               CASE WHEN ref_rewarded THEN ROW_NUMBER() OVER (PARTITION BY ref_by ORDER BY created_at) END,
+               CASE WHEN ref_rewarded THEN 1 ELSE 0 END,
+               'legacy', COALESCE(created_at, NOW()), CASE WHEN ref_rewarded THEN created_at END
+        FROM users WHERE ref_by IS NOT NULL AND ref_by <> tg_id
+        ON CONFLICT (invited_id) DO NOTHING`);
+      await pool.query(`INSERT INTO referral_rewards (user_id, referrer_id, position, milestone, amount, seen)
+        SELECT invited_id, referrer_id, position, FALSE, 1, TRUE FROM referrals
+        WHERE source = 'legacy' AND status = 'confirmed' ON CONFLICT (user_id) DO NOTHING`);
+      console.log('[referral] init ok');
+    } catch (e) { console.error('[referral] init', e.message); }
+  })();
+
+  // ---------- ХЕЛПЕРЫ ----------
+  async function validInviter(id, tgId) {
+    if (!Number.isSafeInteger(id) || id <= 0 || id === tgId) return null;   // нельзя пригласить себя
+    const r = await pool.query('SELECT is_banned FROM users WHERE tg_id = $1', [id]);
+    if (!r.rows.length || r.rows[0].is_banned) return null;                 // реферер должен существовать
+    return id;
+  }
+
+  // Определить реферера для НОВОГО юзера (вызывается из /api/auth только при создании записи)
+  async function resolveInviter(tgId, refCode) {
+    await ready;
+    const pre = await pool.query('SELECT referrer_id FROM referrals WHERE invited_id = $1', [tgId]);
+    if (pre.rows.length) return validInviter(Number(pre.rows[0].referrer_id), tgId); // пришёл через /start ref_
+    if (typeof refCode === 'string' && refCode.startsWith('ref_')) return validInviter(Number(refCode.slice(4)), tgId);
+    return null;
+  }
+
+  // Создать pending-приглашение. Повтор/смена реферера невозможны (PRIMARY KEY).
+  async function register(referrerId, invitedId, source = 'app') {
+    await ready;
+    if (!referrerId || !invitedId || Number(referrerId) === Number(invitedId)) return false;
+    const r = await pool.query(
+      `INSERT INTO referrals (invited_id, referrer_id, source) VALUES ($1,$2,$3) ON CONFLICT (invited_id) DO NOTHING RETURNING invited_id`,
+      [invitedId, referrerId, source]);
+    return r.rowCount > 0;
+  }
+
+  // Переход по t.me/bot?start=ref_123 — регистрируем, только если человека ещё нет в базе
+  async function registerFromBotStart(payload, fromId) {
+    await ready;
+    const inviter = await validInviter(Number(String(payload).slice(4)), fromId);
+    if (!inviter) return false;
+    const exists = await pool.query('SELECT 1 FROM users WHERE tg_id = $1', [fromId]);
+    if (exists.rows.length) return false;      // уже заходил — приглашение не засчитывается
+    return register(inviter, fromId, 'bot');
+  }
+
+  function triesPhrase(n) {
+    return `${n} ${plural(n, 'бесплатная примерка', 'бесплатные примерки', 'бесплатных примерок')}`;
+  }
+
+  // Чат-сообщение новому юзеру о бесплатной примерке
+  function notifyFirstVisit(tgId, tries) {
+    if (!tries || tries <= 0) return;
+    const verb = tries === 1 ? 'доступна' : 'доступны';
+    sendMessage(tgId, `🎁 Вам ${verb} ${triesPhrase(tries)}. Попробуйте прямо сейчас!`, openKb).catch(() => {});
+  }
+
+  // ---------- ПОДТВЕРЖДЕНИЕ ПРИГЛАШЕНИЯ (после первой успешной примерки приглашённого) ----------
+  async function confirmOnFirstTryon(invitedId) {
+    let db;
+    try {
+      await ready;
+      const p = await pool.query(`SELECT referrer_id FROM referrals WHERE invited_id = $1 AND status = 'pending'`, [invitedId]);
+      if (!p.rows.length) return null;                       // не приглашённый или уже засчитан — идемпотентно
+      const referrerId = Number(p.rows[0].referrer_id);
+
+      db = await pool.connect();
+      await db.query('BEGIN');
+      // блокируем реферера: его друзья засчитываются строго по очереди, позиция считается без гонок
+      const ref = await db.query('SELECT tg_id, is_banned FROM users WHERE tg_id = $1 FOR UPDATE', [referrerId]);
+      const claim = await db.query(
+        `UPDATE referrals SET status = 'confirmed', confirmed_at = NOW() WHERE invited_id = $1 AND status = 'pending' RETURNING invited_id`,
+        [invitedId]);
+      if (!claim.rowCount) { await db.query('ROLLBACK'); return null; }   // параллельный вызов уже засчитал
+      if (!ref.rows.length || ref.rows[0].is_banned) {
+        await db.query(`UPDATE referrals SET status = 'rejected' WHERE invited_id = $1`, [invitedId]);
+        await db.query('COMMIT'); return null;
+      }
+      const cnt = await db.query(`SELECT COUNT(*)::int AS c FROM referrals WHERE referrer_id = $1 AND status = 'confirmed'`, [referrerId]);
+      const position = cnt.rows[0].c;                        // текущий уже включён
+      const { amount, milestone } = rewardForPosition(position);
+      await db.query(`UPDATE referrals SET position = $2, reward = $3 WHERE invited_id = $1`, [invitedId, position, amount]);
+      await db.query(
+        `INSERT INTO referral_rewards (user_id, referrer_id, position, milestone, amount) VALUES ($1,$2,$3,$4,$5)`,
+        [invitedId, referrerId, position, milestone, amount]);
+      if (amount > 0) await db.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [amount, referrerId]);
+      await db.query('UPDATE users SET ref_rewarded = TRUE WHERE tg_id = $1', [invitedId]);
+      await db.query('COMMIT');
+      db.release(); db = null;   // освобождаем соединение ДО уведомлений, иначе при параллельных вызовах пул встаёт
+      console.log(`[referral] reward referrer=${referrerId} invited=${invitedId} pos=${position} +${amount}${milestone ? ' MILESTONE' : ''}`);
+
+      // --- уведомления в чат бота ---
+      const next = (Math.floor(position / C.MILESTONE_STEP) + 1) * C.MILESTONE_STEP;
+      let text;
+      if (milestone) {
+        text = `🎉 Ты пригласил ${position} друзей! +${amount} ${triesWord(amount)} зачислено. Следующая награда — на ${position + C.MILESTONE_STEP} приглашённых`;
+      } else if (amount > 0) {
+        text = `🎉 +${amount} ${triesWord(amount)} за приглашение! Ты пригласил ${position} ${peopleWord(position)}`;
+        if (position === C.FIRST_N) text += `\n\nСледующая награда +${C.MILESTONE_REWARD} — на ${next} приглашённых`;
+      } else {
+        text = `👥 Друг сделал первую примерку и засчитан! Приглашено: ${position}\nДо награды +${C.MILESTONE_REWARD} ${triesWord(C.MILESTONE_REWARD)} осталось ${next - position}`;
+      }
+      sendMessage(referrerId, text, openKb).catch(() => {});
+
+      giveAchievement?.(referrerId, 'first_ref');
+      if (position >= 3) giveAchievement?.(referrerId, 'three_refs');
+
+      // --- мониторинг накрутки ---
+      const day = await pool.query(
+        `SELECT COUNT(*)::int AS c FROM referrals WHERE referrer_id = $1 AND status = 'confirmed' AND confirmed_at > NOW() - INTERVAL '24 hours'`,
+        [referrerId]);
+      if (day.rows[0].c === C.SUSPICIOUS_PER_DAY) {
+        const admins = await pool.query('SELECT tg_id FROM users WHERE is_admin = TRUE');
+        for (const a of admins.rows) {
+          sendMessage(a.tg_id, `⚠️ <b>Реферальный алерт</b>\n\nЮзер <code>${referrerId}</code>: ${C.SUSPICIOUS_PER_DAY} засчитанных друзей за 24ч.\nПроверь: /refaudit`).catch(() => {});
+        }
+      }
+      return { referrerId, position, amount, milestone };
+    } catch (e) {
+      await db?.query('ROLLBACK').catch(() => {});
+      logError('referral-confirm', e.message);
+      return null;                                           // ошибка рефералки не должна ломать примерку
+    } finally { db?.release(); }
+  }
+
+  // ---------- СВОДКА ДЛЯ ПРИЛОЖЕНИЯ ----------
+  async function getSummary(tgId) {
+    await ready;
+    const cnt = await pool.query(
+      `SELECT COUNT(*) FILTER (WHERE status = 'confirmed')::int AS confirmed,
+              COUNT(*) FILTER (WHERE status = 'pending')::int AS pending
+       FROM referrals WHERE referrer_id = $1`, [tgId]);
+    const earned = await pool.query('SELECT COALESCE(SUM(amount),0)::int AS s FROM referral_rewards WHERE referrer_id = $1', [tgId]);
+    const un = await pool.query(
+      `SELECT id, position, milestone, amount FROM referral_rewards WHERE referrer_id = $1 AND seen = FALSE ORDER BY id ASC LIMIT 20`, [tgId]);
+    const u = await pool.query('SELECT balance, free_trial_used FROM users WHERE tg_id = $1', [tgId]);
+    const confirmed = cnt.rows[0].confirmed;
+    const next = (Math.floor(confirmed / C.MILESTONE_STEP) + 1) * C.MILESTONE_STEP;
+    return {
+      referralCount: confirmed,
+      pendingReferrals: cnt.rows[0].pending,
+      earnedTries: earned.rows[0].s,
+      nextMilestone: next,
+      remainingToMilestone: next - confirmed,
+      milestoneReward: C.MILESTONE_REWARD,
+      firstN: C.FIRST_N,
+      firstReward: C.FIRST_REWARD,
+      balance: u.rows[0]?.balance ?? 0,
+      freeTrialUsed: !!u.rows[0]?.free_trial_used,
+      link: `https://t.me/${BOT_NAME}?start=ref_${tgId}`,
+      unseen: un.rows,
+    };
+  }
+
+  // ---------- ЭНДПОИНТЫ ----------
+  const authed = (req, res) => {
+    const tgUser = verifyTelegramInitData(req.body?.initData || '');
+    if (!tgUser) { res.status(401).json({ error: 'Unauthorized' }); return null; }   // гость без initData
+    return tgUser;
+  };
+
+  // Сводка: счётчики, прогресс, баланс, непоказанные награды
+  app.post('/api/referral/info', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    try { res.json({ success: true, ...(await getSummary(tgUser.id)) }); }
+    catch (e) { logError('referral-info', e.message); res.status(500).json({ error: 'Server error' }); }
+  });
+
+  // Список приглашённых для раздела «Мои приглашения»
+  app.post('/api/referral/list', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    try {
+      await ready;
+      const r = await pool.query(
+        `SELECT r.invited_id, r.status, r.reward, r.position, r.created_at, r.confirmed_at, u.first_name, u.photo_url
+         FROM referrals r LEFT JOIN users u ON u.tg_id = r.invited_id
+         WHERE r.referrer_id = $1 AND r.status IN ('pending','confirmed')
+         ORDER BY r.created_at DESC LIMIT 200`, [tgUser.id]);
+      res.json({ success: true, items: r.rows.map(x => ({ ...x, invited_id: String(x.invited_id) })) });
+    } catch (e) { logError('referral-list', e.message); res.status(500).json({ error: 'Server error' }); }
+  });
+
+  // Отметить награды показанными (чтобы модалка/toast не повторялись)
+  app.post('/api/referral/seen', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(Number.isInteger).slice(0, 50);
+    try {
+      if (ids.length) await pool.query('UPDATE referral_rewards SET seen = TRUE WHERE referrer_id = $1 AND id = ANY($2)', [tgUser.id, ids]);
+      res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: 'Server error' }); }
+  });
+
+  // ---------- ОТЧЁТ ДЛЯ АДМИНА (команда /refaudit в боте) ----------
+  async function auditText() {
+    await ready;
+    const tot = (await pool.query(`SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status='confirmed')::int AS ok, COUNT(*) FILTER (WHERE status='pending')::int AS pend FROM referrals`)).rows[0];
+    const paid = (await pool.query(`SELECT COALESCE(SUM(amount) FILTER (WHERE created_at > NOW() - INTERVAL '7 days'),0)::int AS w, COALESCE(SUM(amount),0)::int AS t FROM referral_rewards`)).rows[0];
+    const top = await pool.query(
+      `SELECT r.referrer_id, u.first_name, COUNT(*)::int AS c, COALESCE(SUM(r.reward),0)::int AS earned
+       FROM referrals r LEFT JOIN users u ON u.tg_id = r.referrer_id
+       WHERE r.status = 'confirmed' AND r.confirmed_at > NOW() - INTERVAL '7 days'
+       GROUP BY r.referrer_id, u.first_name ORDER BY c DESC LIMIT 10`);
+    const sus = await pool.query(
+      `SELECT referrer_id, COUNT(*)::int AS c FROM referrals WHERE status='confirmed' AND confirmed_at > NOW() - INTERVAL '24 hours'
+       GROUP BY referrer_id HAVING COUNT(*) >= $1 ORDER BY c DESC LIMIT 10`, [C.SUSPICIOUS_PER_DAY]);
+    let m = `👥 <b>Рефералы</b>\n\nВсего приглашений: <b>${tot.total}</b> (засчитано ${tot.ok}, ждут ${tot.pend})\n`;
+    m += `Выдано примерок: за 7 дней <b>${paid.w}</b>, всего <b>${paid.t}</b>\n≈ расход: <b>${paid.t * C.COST_PER_TRY_RUB} ₽</b> (по ${C.COST_PER_TRY_RUB} ₽/примерка)\n\n`;
+    m += `<b>Топ за 7 дней:</b>\n` + (top.rows.map(x => `• ${esc(x.first_name || '—')} <code>${x.referrer_id}</code> — ${x.c} друзей, +${x.earned}`).join('\n') || '—');
+    m += `\n\n<b>Подозрительные (≥${C.SUSPICIOUS_PER_DAY} за 24ч):</b>\n` + (sus.rows.map(x => `⚠️ <code>${x.referrer_id}</code> — ${x.c}`).join('\n') || 'нет ✅');
+    return m;
+  }
+
+  return {
+    ready, resolveInviter, register, registerFromBotStart, notifyFirstVisit,
+    confirmOnFirstTryon, getSummary, auditText,
+    firstFreeTries: () => Math.max(0, Number(C.FIRST_FREE_TRIES) || 0),
+  };
+}
