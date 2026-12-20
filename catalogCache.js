@@ -3,12 +3,15 @@
 // Кладётся рядом с server.js (папка gf-backend).
 //
 // Что делает:
-//  1) держит весь каталог товаров в памяти сервера и обновляет его раз в минуту
-//     (вместо тяжёлого запроса в базу на КАЖДОЕ открытие каталога);
-//  2) добавляет индекс в базе, чтобы запросы были быстрее;
-//  3) подменяет два маршрута: /api/catalog и /api/catalog-personal
-//     (старые остаются в server.js, но до них очередь уже не доходит).
-// Ответы приходят в том же формате, что и раньше — фронт ничего не заметит.
+//  1) держит весь каталог в памяти и обновляет раз в минуту (в фоне, без ожидания пользователем);
+//  2) добавляет индекс в базе;
+//  3) подменяет два маршрута: /api/catalog и /api/catalog-personal (формат ответов прежний).
+//
+// Что ускорено по сравнению с прошлой версией:
+//  • хэши id/категории считаются ОДИН раз при загрузке, а не на каждый запрос для каждого товара;
+//  • закреплённые товары отделены заранее — сортируется только остальное;
+//  • «для тебя»: выбирается нужное число случайных товаров, а не перемешивается весь каталог;
+//  • ответ каталога кэшируется у клиента на минуту (адрес содержит seed — выдача не «залипает»).
 // ============================================================
 
 import { isUnderwear } from './productFilter.js';
@@ -24,20 +27,41 @@ function h32(str) {
   return h >>> 0;
 }
 
-function shuffle(arr) {
+// быстрое перемешивание двух 32-битных чисел (вместо хэширования строки)
+function mix(a, b) {
+  let x = (a ^ Math.imul(b, 0x9e3779b1)) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+// n случайных элементов без полного перемешивания массива
+function sample(arr, n) {
   const a = arr.slice();
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+  const k = Math.min(n, a.length);
+  for (let i = 0; i < k; i++) {
+    const j = i + Math.floor(Math.random() * (a.length - i));
     [a[i], a[j]] = [a[j], a[i]];
   }
-  return a;
+  return a.slice(0, k);
 }
+const shuffle = (arr) => sample(arr, arr.length);
 
 function publicItem(p) {
   return {
     id: p.id, wb_id: p.wb_id, name: p.name, price: p.price, category: p.category,
     image_url: p.image_url, fallback_url: p.fallback_url, description: p.description, source_url: p.source_url,
   };
+}
+
+// Выдача страницы: закреплённые первыми (в стабильном порядке), остальные — в порядке, зависящем от seed.
+export function pageOf(list, seedHash, from, to) {
+  const pinned = [], rest = [];
+  for (const p of list) (p.is_pinned ? pinned : rest).push(p);
+  const keyed = rest.map((p) => ({ p, k: mix(p._h, seedHash) }));
+  keyed.sort((a, b) => a.k - b.k);
+  const ordered = pinned.length ? [...pinned, ...keyed.map((x) => x.p)] : keyed.map((x) => x.p);
+  return ordered.slice(from, to);
 }
 
 export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
@@ -54,8 +78,11 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
        WHERE is_active = TRUE AND category != 'accessory'`
     );
     const byCat = new Map();
-    const rows = r.rows.filter((p) => !isUnderwear(p.name)); // бельё никогда не показываем
-    for (const p of rows) {
+    const rows = [];
+    for (const p of r.rows) {
+      if (isUnderwear(p.name)) continue;        // бельё никогда не показываем
+      p._h = h32(`${p.category}|${p.id}`);      // считаем один раз
+      rows.push(p);
       if (!byCat.has(p.category)) byCat.set(p.category, []);
       byCat.get(p.category).push(p);
     }
@@ -64,8 +91,7 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
 
   // Первый раз ждём базу, потом отдаём из памяти, а обновляем втихую в фоне
   async function getCache() {
-    const fresh = Date.now() - cache.at < TTL_MS;
-    if (fresh) return cache;
+    if (Date.now() - cache.at < TTL_MS) return cache;
     if (!loading) loading = reload().catch((e) => console.error('[catalogCache]', e.message)).finally(() => { loading = null; });
     if (cache.at === 0) await loading; // самый первый запуск — дождёмся
     return cache;
@@ -79,22 +105,13 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
       const c = await getCache();
       const cleanSeed = String(seed).replace(/[^a-zA-Z0-9_-]/g, '');
       const isAll = !category || category === 'all' || category === 'accessory';
-
-      const pool_ = isAll ? c.items : (c.byCat.get(String(category)) || []);
-      const keyed = pool_.map((p) => ({
-        p,
-        k: h32(isAll ? `${p.id}|${cleanSeed}` : `${p.category}|${p.id}|${cleanSeed}`),
-      }));
-      keyed.sort((a, b) => {
-        const pa = a.p.is_pinned ? 1 : 0, pb = b.p.is_pinned ? 1 : 0;
-        if (pa !== pb) return pb - pa;
-        return a.k - b.k;
-      });
+      const list = isAll ? c.items : (c.byCat.get(String(category)) || []);
 
       const from = Math.max(0, Number(offset) || 0);
       const to = from + Math.max(1, Math.min(300, Number(limit) || 300));
-      const items = keyed.slice(from, to).map((x) => publicItem(x.p));
+      const items = pageOf(list, h32(cleanSeed), from, to).map(publicItem);
 
+      res.set('Cache-Control', 'private, max-age=60');
       res.json({ success: true, items });
     } catch (e) {
       console.error('[catalog]', e.message);
@@ -108,7 +125,7 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
     const limit = Math.min(50, Number(req.query.limit) || 40);
     try {
       const c = await getCache();
-      const randomItems = () => shuffle(c.items).slice(0, limit).map(publicItem);
+      const randomItems = () => sample(c.items, limit).map(publicItem);
 
       const tgUser = verifyTelegramInitData(initData);
       if (!tgUser) return res.json({ success: true, items: randomItems(), personalized: false });
@@ -127,19 +144,19 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
 
       const topCats = prefs.rows.map((x) => x.category);
       const p = u.rows[0]?.personalization || {};
-      // старое название «autumn» теперь «winter»
-      const fix = (x) => (x === 'autumn' ? 'winter' : x);
+      const fix = (x) => (x === 'autumn' ? 'winter' : x);   // старое название «autumn» теперь «winter»
       if (p.style_cat && !topCats.includes(fix(p.style_cat))) topCats.unshift(fix(p.style_cat));
       if (p.season_cat && !topCats.includes(fix(p.season_cat))) topCats.push(fix(p.season_cat));
 
       if (!topCats.length) return res.json({ success: true, items: randomItems(), personalized: false });
 
       const favLimit = Math.ceil(limit * 0.7);
-      const favPool = c.items.filter((x) => topCats.includes(x.category));
-      const restPool = c.items.filter((x) => !topCats.includes(x.category));
-
-      const fav = shuffle(favPool).slice(0, favLimit);
-      const rand = shuffle(restPool).slice(0, limit - fav.length); // если любимых мало — добираем другими
+      // собираем «любимые» из заранее разложенных по категориям списков, а не фильтруем весь каталог
+      const favPool = topCats.flatMap((cat) => c.byCat.get(cat) || []);
+      const fav = sample(favPool, favLimit);
+      const favIds = new Set(fav.map((x) => x.id));
+      const restPool = c.items.filter((x) => !topCats.includes(x.category) && !favIds.has(x.id));
+      const rand = sample(restPool, limit - fav.length);   // если любимых мало — добираем другими
 
       const items = shuffle([...fav, ...rand]).map(publicItem);
       res.json({ success: true, items, personalized: true, topCats });
