@@ -7,10 +7,16 @@
 
 // ---------- ПРАВИЛА (меняй здесь) ----------
 export const REF_CONFIG = {
-  FIRST_N: 5,               // за первых N засчитанных друзей даём награду
+  FIRST_N: 3,               // за первых N засчитанных друзей даём бесплатную награду (каждая стоит тебе ~4 ₽)
   FIRST_REWARD: 1,          // ...по столько примерок за каждого
   MILESTONE_STEP: 10,       // рубеж: каждый 10-й друг (10, 20, 30…)
-  MILESTONE_REWARD: 5,      // ...даёт столько примерок единовременно
+  MILESTONE_REWARD: 0,      // 0 = рубежи выключены (раньше +5 бесплатных примерок = 20 ₽ убытка)
+
+  // 💸 ГЛАВНОЕ: награда, которая оплачивается деньгами друзей
+  CASHBACK_PERCENT: 20,     // с каждой покупки приглашённого пригласившему возвращается N% примерками
+  STARS_PER_TRY: 10,        // «розничная» цена примерки в ⭐ (для расчёта кэшбэка)
+  FRIEND_FIRST_BUY_BONUS: 2,// другу, пришедшему по приглашению: +N примерок к его ПЕРВОЙ покупке (0 = выключить)
+  STAR_RUB: 1.2,            // сколько ₽ ты получаешь с 1 ⭐ после вывода (для отчёта)
   FIRST_FREE_TRIES: 1,      // бесплатные примерки новому юзеру при первом заходе (0 = выключить)
   SUSPICIOUS_PER_DAY: 10,   // если у одного реферера ≥ N засчитанных за 24ч — алерт админам
   COST_PER_TRY_RUB: 4,      // для отчёта /refaudit (себестоимость 3–5 ₽)
@@ -20,7 +26,7 @@ export const REF_CONFIG = {
 export function rewardForPosition(k) {
   const c = REF_CONFIG;
   if (k <= c.FIRST_N) return { amount: c.FIRST_REWARD, milestone: false };
-  if (k % c.MILESTONE_STEP === 0) return { amount: c.MILESTONE_REWARD, milestone: true };
+  if (c.MILESTONE_REWARD > 0 && k % c.MILESTONE_STEP === 0) return { amount: c.MILESTONE_REWARD, milestone: true };
   return { amount: 0, milestone: false };
 }
 
@@ -67,6 +73,19 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
         UNIQUE (user_id)                              -- вторая защита от двойного начисления
       )`);
       await pool.query(`CREATE INDEX IF NOT EXISTS referral_rewards_ref_idx ON referral_rewards (referrer_id, created_at DESC)`);
+      // журнал кэшбэка с покупок друзей и бонусов друзьям за первую покупку
+      await pool.query(`CREATE TABLE IF NOT EXISTS referral_cashback (
+        id SERIAL PRIMARY KEY,
+        kind TEXT NOT NULL,                           -- cashback (пригласившему) | friend_bonus (другу)
+        charge_id TEXT NOT NULL,                      -- платёж, за который начислено
+        referrer_id BIGINT NOT NULL,
+        buyer_id BIGINT NOT NULL,
+        stars INT NOT NULL DEFAULT 0,
+        amount INT NOT NULL,                          -- сколько примерок начислено
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (charge_id, kind)                      -- один платёж = одно начисление
+      )`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS referral_cashback_ref_idx ON referral_cashback (referrer_id)`);
       // флаг «бесплатная примерка при первом заходе уже выдана»; старым юзерам = TRUE (им не выдаём)
       await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS free_trial_used BOOLEAN NOT NULL DEFAULT TRUE`);
       await pool.query(`ALTER TABLE users ALTER COLUMN free_trial_used SET DEFAULT FALSE`);
@@ -170,14 +189,14 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
 
       // --- уведомления в чат бота ---
       const next = (Math.floor(position / C.MILESTONE_STEP) + 1) * C.MILESTONE_STEP;
+      const cashTail = `\n\n💸 Когда друг купит примерки, тебе вернётся ${C.CASHBACK_PERCENT}% примерками.`;
       let text;
       if (milestone) {
         text = `🎉 Ты пригласил ${position} друзей! +${amount} ${triesWord(amount)} зачислено. Следующая награда — на ${position + C.MILESTONE_STEP} приглашённых`;
       } else if (amount > 0) {
-        text = `🎉 +${amount} ${triesWord(amount)} за приглашение! Ты пригласил ${position} ${peopleWord(position)}`;
-        if (position === C.FIRST_N) text += `\n\nСледующая награда +${C.MILESTONE_REWARD} — на ${next} приглашённых`;
+        text = `🎉 +${amount} ${triesWord(amount)} за приглашение! Ты пригласил ${position} ${peopleWord(position)}` + cashTail;
       } else {
-        text = `👥 Друг сделал первую примерку и засчитан! Приглашено: ${position}\nДо награды +${C.MILESTONE_REWARD} ${triesWord(C.MILESTONE_REWARD)} осталось ${next - position}`;
+        text = `👥 Друг сделал первую примерку и засчитан! Приглашено: ${position}` + cashTail;
       }
       sendMessage(referrerId, text, openKb).catch(() => {});
 
@@ -202,6 +221,50 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     } finally { db?.release(); }
   }
 
+  // ---------- 💸 ПОКУПКА ПРИГЛАШЁННОГО: кэшбэк пригласившему + бонус другу ----------
+  // Вызывается из server.js после успешной оплаты. Безопасно вызывать повторно (UNIQUE по charge_id).
+  async function onPurchase({ buyerId, chargeId, stars, productType }) {
+    try {
+      await ready;
+      if (!buyerId || !chargeId || !(stars > 0) || productType === 'gift') return null;
+      const r = await pool.query(`SELECT referrer_id FROM referrals WHERE invited_id = $1 AND status IN ('pending','confirmed')`, [buyerId]);
+      if (!r.rows.length) return null;                          // человек пришёл не по приглашению
+      const referrerId = Number(r.rows[0].referrer_id);
+      const bu = await pool.query('SELECT first_name FROM users WHERE tg_id = $1', [buyerId]);
+      const buyerName = esc(bu.rows[0]?.first_name || 'Друг');
+
+      // 1) кэшбэк пригласившему: N% от стоимости покупки, переведённых в примерки (минимум 1)
+      const ref = await pool.query('SELECT is_banned FROM users WHERE tg_id = $1', [referrerId]);
+      if (C.CASHBACK_PERCENT > 0 && ref.rows.length && !ref.rows[0].is_banned) {
+        const amount = Math.max(1, Math.floor(stars * C.CASHBACK_PERCENT / 100 / C.STARS_PER_TRY));
+        const ins = await pool.query(
+          `INSERT INTO referral_cashback (kind, charge_id, referrer_id, buyer_id, stars, amount) VALUES ('cashback',$1,$2,$3,$4,$5) ON CONFLICT (charge_id, kind) DO NOTHING RETURNING id`,
+          [chargeId, referrerId, buyerId, stars, amount]);
+        if (ins.rowCount) {
+          await pool.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [amount, referrerId]);
+          sendMessage(referrerId, `💸 <b>${buyerName}</b> купил(а) примерки — тебе кэшбэк <b>+${amount} ${triesWord(amount)}</b>!\n\nС каждой покупки друзей тебе возвращается ${C.CASHBACK_PERCENT}%.`, openKb).catch(() => {});
+          console.log(`[referral] cashback referrer=${referrerId} buyer=${buyerId} +${amount}`);
+        }
+      }
+
+      // 2) бонус другу за первую покупку (чтобы он решился купить)
+      if (C.FRIEND_FIRST_BUY_BONUS > 0) {
+        const cnt = await pool.query('SELECT COUNT(*)::int AS c FROM payments WHERE tg_id = $1', [buyerId]);
+        if (cnt.rows[0].c === 1) {
+          const b = C.FRIEND_FIRST_BUY_BONUS;
+          const ins2 = await pool.query(
+            `INSERT INTO referral_cashback (kind, charge_id, referrer_id, buyer_id, stars, amount) VALUES ('friend_bonus',$1,$2,$3,$4,$5) ON CONFLICT (charge_id, kind) DO NOTHING RETURNING id`,
+            [chargeId, referrerId, buyerId, stars, b]);
+          if (ins2.rowCount) {
+            await pool.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [b, buyerId]);
+            sendMessage(buyerId, `🎁 Подарок за первую покупку по приглашению: <b>+${b} ${triesWord(b)}</b>!`, openKb).catch(() => {});
+          }
+        }
+      }
+      return { referrerId };
+    } catch (e) { logError('referral-purchase', e.message); return null; }   // ошибка рефералки не должна ломать оплату
+  }
+
   // ---------- СВОДКА ДЛЯ ПРИЛОЖЕНИЯ ----------
   async function getSummary(tgId) {
     await ready;
@@ -210,6 +273,7 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
               COUNT(*) FILTER (WHERE status = 'pending')::int AS pending
        FROM referrals WHERE referrer_id = $1`, [tgId]);
     const earned = await pool.query('SELECT COALESCE(SUM(amount),0)::int AS s FROM referral_rewards WHERE referrer_id = $1', [tgId]);
+    const cb = await pool.query(`SELECT COALESCE(SUM(amount),0)::int AS s, COUNT(DISTINCT buyer_id)::int AS buyers FROM referral_cashback WHERE referrer_id = $1 AND kind = 'cashback'`, [tgId]);
     const un = await pool.query(
       `SELECT id, position, milestone, amount FROM referral_rewards WHERE referrer_id = $1 AND seen = FALSE ORDER BY id ASC LIMIT 20`, [tgId]);
     const u = await pool.query('SELECT balance, free_trial_used FROM users WHERE tg_id = $1', [tgId]);
@@ -218,7 +282,11 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     return {
       referralCount: confirmed,
       pendingReferrals: cnt.rows[0].pending,
-      earnedTries: earned.rows[0].s,
+      earnedTries: earned.rows[0].s + cb.rows[0].s,
+      cashbackEarned: cb.rows[0].s,
+      friendsBought: cb.rows[0].buyers,
+      cashbackPercent: C.CASHBACK_PERCENT,
+      friendBuyBonus: C.FRIEND_FIRST_BUY_BONUS,
       nextMilestone: next,
       remainingToMilestone: next - confirmed,
       milestoneReward: C.MILESTONE_REWARD,
@@ -282,8 +350,13 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     const sus = await pool.query(
       `SELECT referrer_id, COUNT(*)::int AS c FROM referrals WHERE status='confirmed' AND confirmed_at > NOW() - INTERVAL '24 hours'
        GROUP BY referrer_id HAVING COUNT(*) >= $1 ORDER BY c DESC LIMIT 10`, [C.SUSPICIOUS_PER_DAY]);
+    const rev = (await pool.query(`SELECT COALESCE(SUM(stars),0)::int AS s, COUNT(DISTINCT tg_id)::int AS buyers FROM payments WHERE tg_id IN (SELECT invited_id FROM referrals) AND product <> 'gift'`)).rows[0];
+    const cbk = (await pool.query(`SELECT COALESCE(SUM(amount),0)::int AS a FROM referral_cashback`)).rows[0];
+    const revRub = Math.round(rev.s * C.STAR_RUB);
+    const costRub = (paid.t + cbk.a + tot.total * C.FIRST_FREE_TRIES) * C.COST_PER_TRY_RUB;
     let m = `👥 <b>Рефералы</b>\n\nВсего приглашений: <b>${tot.total}</b> (засчитано ${tot.ok}, ждут ${tot.pend})\n`;
     m += `Выдано примерок: за 7 дней <b>${paid.w}</b>, всего <b>${paid.t}</b>\n≈ расход: <b>${paid.t * C.COST_PER_TRY_RUB} ₽</b> (по ${C.COST_PER_TRY_RUB} ₽/примерка)\n\n`;
+    m += `💰 <b>Окупаемость</b>\nПриглашённые купили: <b>${rev.buyers}</b> чел. на <b>${rev.s}⭐</b> ≈ ${revRub} ₽\nКэшбэк и бонусы выданы: ${cbk.a} ${triesWord(cbk.a)}\nРасходы на примерки (награды + бесплатные примерки друзей): ≈ ${costRub} ₽\nИтог: <b>${revRub - costRub >= 0 ? '+' : ''}${revRub - costRub} ₽</b> ${revRub - costRub >= 0 ? '✅' : '❌ — уменьши FIRST_N или награды'}\n\n`;
     m += `<b>Топ за 7 дней:</b>\n` + (top.rows.map(x => `• ${esc(x.first_name || '—')} <code>${x.referrer_id}</code> — ${x.c} друзей, +${x.earned}`).join('\n') || '—');
     m += `\n\n<b>Подозрительные (≥${C.SUSPICIOUS_PER_DAY} за 24ч):</b>\n` + (sus.rows.map(x => `⚠️ <code>${x.referrer_id}</code> — ${x.c}`).join('\n') || 'нет ✅');
     return m;
@@ -291,7 +364,7 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
 
   return {
     ready, resolveInviter, register, registerFromBotStart, notifyFirstVisit,
-    confirmOnFirstTryon, getSummary, auditText,
+    confirmOnFirstTryon, onPurchase, getSummary, auditText,
     firstFreeTries: () => Math.max(0, Number(C.FIRST_FREE_TRIES) || 0),
-  };
 }
+  };
