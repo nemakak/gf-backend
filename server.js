@@ -9,11 +9,29 @@ import { pool } from './db.js';
 import { refreshCatalog } from './wbParser.js';
 import { initReferrals } from './referral.js';
 import { registerCatalogRoutes } from './catalogCache.js';
+import { isUnderwear, deactivateBlockedProducts } from './productFilter.js';
 
 const app = express();
 app.use(cors({ origin: (o, cb) => cb(null, true), credentials: true }));
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '6mb' }));
+app.use(express.urlencoded({ extended: true, limit: '6mb' }));
+
+// 🛡 Простой лимит запросов: не больше 240 в минуту с одного IP (вебхук Telegram не трогаем)
+const rateMap = new Map();
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/') || req.path === '/api/webhook/telegram') return next();
+  const k = req.ip; const now = Date.now();
+  const e = rateMap.get(k);
+  if (!e || now - e.t > 60000) { rateMap.set(k, { t: now, c: 1 }); return next(); }
+  if (++e.c > 240) return res.status(429).json({ error: 'Слишком много запросов, подожди минуту' });
+  next();
+});
+setInterval(() => { const now = Date.now(); for (const [k, e] of rateMap) if (now - e.t > 60000) rateMap.delete(k); }, 60000).unref();
+
+// 🛡 Секрет вебхука Telegram (иначе любой может прислать «фейковую оплату»). Как включить — в инструкции.
+const WEBHOOK_SECRET = process.env.TG_WEBHOOK_SECRET || '';
+if (!WEBHOOK_SECRET) console.warn('[security] TG_WEBHOOK_SECRET не задан — вебхук не защищён!');
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const FRONT_URL = process.env.FRONT_URL || 'https://gf-front.vercel.app';
@@ -39,9 +57,6 @@ const ACHIEVEMENTS = {
   first_ref:    { emoji: '👥', name: 'Первый друг',     desc: 'Пригласил первую подругу' },
   three_refs:   { emoji: '🎉', name: '3 подруги',       desc: 'Пригласил 3 подруг' },
   first_pay:    { emoji: '💎', name: 'Первый платёж',   desc: 'Купил попытки' },
-  streak_3:     { emoji: '🔥', name: 'Стрик 3 дня',     desc: 'Заходил 3 дня подряд' },
-  streak_5:     { emoji: '⚡️', name: 'Стрик 5 дней',    desc: 'Заходил 5 дней подряд' },
-  streak_7:     { emoji: '🌟', name: 'Стрик 7 дней',    desc: 'Заходил неделю подряд' },
   multi_tryon:  { emoji: '🎨', name: 'Мульти-примерка', desc: 'Пример 2-3 вещи сразу' },
   own_product:  { emoji: '📦', name: 'Свой товар',      desc: 'Примерил свой товар' },
 };
@@ -55,9 +70,6 @@ const ACHIEVEMENTS = {
       ['maintenance', 'false'],
       ['maintenance_text', 'Ведутся технические работы. Заходите чуть позже ✨'],
       ['start_balance', '2'],
-      ['daily_bonus', '1'],
-      ['streak_reward_own', '3'],
-      ['streak_enabled', 'true'],
       ['ref_bonus', '1'],
       ['one_time_message', ''],
     ];
@@ -74,6 +86,8 @@ const ACHIEVEMENTS = {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_days INT DEFAULT 0;`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_streak_date DATE;`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily_bonus DATE;`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS src TEXT;`); // откуда пришёл юзер (yt/tt/th/ig/sh/st)
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS payments_charge_uidx ON payments (charge_id)`).catch(() => {}); // защита от двойного зачисления
     await pool.query(`ALTER TABLE users ALTER COLUMN balance SET DEFAULT 0;`);
     // старым юзерам стартовый код недоступен (они уже получали 2 примерки)
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS starter_used BOOLEAN NOT NULL DEFAULT TRUE;`);
@@ -164,12 +178,19 @@ async function logGeneration(tgId, model, success, itemId = null) {
 
 function verifyTelegramInitData(initData) {
   try {
+    if (!initData || typeof initData !== 'string' || initData.length > 4096) return null;
     const p = new URLSearchParams(initData);
     const hash = p.get('hash'); p.delete('hash');
+    if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) return null;
+    // подпись не должна быть старше 2 суток (защита от повторного использования украденных данных)
+    const authDate = Number(p.get('auth_date'));
+    if (!authDate || Date.now() / 1000 - authDate > 2 * 86400) return null;
     const str = [...p.entries()].sort().map(([k, v]) => `${k}=${v}`).join('\n');
     const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
-    const ok = crypto.createHmac('sha256', key).update(str).digest('hex') === hash;
-    return ok ? JSON.parse(p.get('user')) : null;
+    const calc = crypto.createHmac('sha256', key).update(str).digest();
+    const given = Buffer.from(hash, 'hex');
+    if (given.length !== calc.length || !crypto.timingSafeEqual(given, calc)) return null;
+    return JSON.parse(p.get('user'));
   } catch { return null; }
 }
 async function tgApi(method, payload) {
@@ -204,7 +225,6 @@ async function setSetting(key, value) {
   settingsCache.delete(key);
 }
 async function isMaintenanceMode() { return (await getSetting('maintenance', 'false')) === 'true'; }
-async function isStreakEnabled() { return (await getSetting('streak_enabled', 'true')) === 'true'; }
 async function giveAchievement(tgId, code) {
   try {
     const r = await pool.query(`INSERT INTO achievements (user_id, code) VALUES ($1, $2) ON CONFLICT (user_id, code) DO NOTHING RETURNING id`, [tgId, code]);
@@ -301,34 +321,27 @@ app.post('/api/auth', async (req, res) => {
   if (!tgUser) { return res.status(401).json({ error: 'Unauthorized' }); }
   const { id: tgId, first_name, username, photo_url } = tgUser;
   try {
-    let startBalance = Number(await getSetting('start_balance', '2'));
-    if (!Number.isFinite(startBalance) || startBalance < 0) startBalance = 2;
-    let dailyBonusTries = Number(await getSetting('daily_bonus', '1'));
-    if (!Number.isFinite(dailyBonusTries) || dailyBonusTries < 0) dailyBonusTries = 1;
-    let streakReward = Number(await getSetting('streak_reward_own', '3'));
-    if (!Number.isFinite(streakReward) || streakReward < 0) streakReward = 3;
-    const refBonus = Number(await getSetting('ref_bonus', '1'));
-    const streakEnabled = await isStreakEnabled();
-
     const existing = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
-    let user, dailyBonus = 0, streakBonus = 0, streakDays = 0, streakSecondsToday = 0, isNewUser = false;
-    const today = new Date().toISOString().slice(0, 10);
+    let user, isNewUser = false;
 
     if (existing.rows.length === 0) {
-      // 👥 реферер: из startapp (refCode) или из /start ref_ в боте; проверки — в referral.js
+      // 👥 реферер: из startapp (ref_123...) или из /start ref_ в боте; проверки — в referral.js
       const inviterId = await referrals.resolveInviter(tgId, refCode);
       // 🎁 бесплатная примерка при первом заходе (REF_CONFIG.FIRST_FREE_TRIES в referral.js)
       const initialBalance = referrals.firstFreeTries();
       const ins = await pool.query(
-        `INSERT INTO users (tg_id, username, first_name, photo_url, balance, own_tries, sub_active, ref_by, last_active, streak_days, last_streak_date, last_daily_bonus, free_trial_used)
-         VALUES ($1,$2,$3,$4,$5,0,FALSE,$6,NOW(),1,CURRENT_DATE,CURRENT_DATE,TRUE) RETURNING *`,
+        `INSERT INTO users (tg_id, username, first_name, photo_url, balance, own_tries, sub_active, ref_by, last_active, free_trial_used)
+         VALUES ($1,$2,$3,$4,$5,0,FALSE,$6,NOW(),TRUE) RETURNING *`,
         [tgId, username || null, first_name || null, photo_url || null, initialBalance, inviterId]);
       user = ins.rows[0];
       isNewUser = true;
+      // 📈 откуда пришёл: startapp=p12345678_syt → источник «yt» (YouTube Shorts)
+      const rc = String(refCode || '');
+      const srcM = rc.startsWith('gift_') ? null : rc.match(/(?:^|_)s([a-z]{2,8})(?:_|$)/);
+      if (srcM) { await pool.query('UPDATE users SET src = $1 WHERE tg_id = $2', [srcM[1], tgId]).catch(() => {}); user.src = srcM[1]; }
       // приглашение в статусе «ожидает» — засчитается после первой примерки
       if (inviterId) await referrals.register(inviterId, tgId, 'app').catch((e) => logError('referral-register', e.message));
       referrals.notifyFirstVisit(tgId, initialBalance);
-      streakDays = 1;
     } else {
       user = existing.rows[0];
       if (user.is_banned) return res.status(403).json({ error: 'Banned', reason: user.ban_reason || 'Нарушение правил' });
@@ -336,42 +349,6 @@ app.post('/api/auth', async (req, res) => {
         `UPDATE users SET first_name=$1, username=$2, photo_url=$3, last_active=NOW() WHERE tg_id=$4 RETURNING *`,
         [first_name || null, username || null, photo_url || null, tgId]);
       user = upd.rows[0];
-
-            if (streakEnabled) {
-        // Если день новый — сбрасываем таймер
-        const lastTimerDate = user.streak_timer_date ? new Date(user.streak_timer_date).toISOString().slice(0, 10) : null;
-        let secondsToday = 0;
-        if (lastTimerDate !== today) {
-          secondsToday = 0;
-          await pool.query('UPDATE users SET streak_seconds_today = 0, streak_timer_date = CURRENT_DATE WHERE tg_id = $1', [tgId]);
-        } else {
-          secondsToday = user.streak_seconds_today || 0;
-        }
-
-        // Проверяем — пропустил ли вчерашний день (сгорание серии)
-        const lastCounted = user.streak_last_counted ? new Date(user.streak_last_counted).toISOString().slice(0, 10) : null;
-        const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-
-        if (lastCounted && lastCounted !== today && lastCounted !== yesterday) {
-          await pool.query('UPDATE users SET streak_days = 0 WHERE tg_id = $1', [tgId]);
-          user.streak_days = 0;
-        }
-
-        streakDays = user.streak_days || 0;
-        streakSecondsToday = secondsToday;
-
-        // Ежедневный бонус
-        const lastDaily = user.last_daily_bonus ? new Date(user.last_daily_bonus).toISOString().slice(0, 10) : null;
-        if (lastDaily !== today && streakDays % 5 !== 0) {
-          await pool.query('UPDATE users SET balance = balance + $1, last_daily_bonus = CURRENT_DATE WHERE tg_id = $2', [dailyBonusTries, tgId]);
-          dailyBonus = dailyBonusTries;
-          user.balance += dailyBonusTries;
-        } else if (lastDaily !== today) {
-          await pool.query('UPDATE users SET last_daily_bonus = CURRENT_DATE WHERE tg_id = $1', [tgId]);
-        }
-      } else {
-        streakDays = user.streak_days || 0;
-      }
     }
 
     let oneTimeMsg = null;
@@ -384,18 +361,14 @@ app.post('/api/auth', async (req, res) => {
       }
     }
 
-        res.json({
-  success: true,
-  user: { ...user, streak_days: streakDays, personalized: user.personalized || false, secret_bought: user.secret_bought || false },
-  daily_bonus: dailyBonus,
-  streak_bonus: streakBonus,
-  is_new_user: isNewUser,
-  first_free_tries: isNewUser ? referrals.firstFreeTries() : 0,
-  referral: await referrals.getSummary(tgId).catch(() => null),
-  streak_enabled: streakEnabled,
-  streak_seconds_today: streakSecondsToday,
-  one_time_message: oneTimeMsg,
-});
+    res.json({
+      success: true,
+      user: { ...user, personalized: user.personalized || false, secret_bought: user.secret_bought || false },
+      is_new_user: isNewUser,
+      first_free_tries: isNewUser ? referrals.firstFreeTries() : 0,
+      referral: await referrals.getSummary(tgId).catch(() => null),
+      one_time_message: oneTimeMsg,
+    });
   } catch (e) {
     logError('auth', e.message);
     res.status(500).json({ error: 'Server error' });
@@ -707,6 +680,17 @@ app.post('/api/subscription/switch', async (req, res) => {
   }
 });
 
+// 🔗 Открыть вещь по артикулу WB (для ссылок t.me/бот/app?startapp=p12345678_syt из соцсетей)
+app.get('/api/product-by-wb', async (req, res) => {
+  const wb = Number(req.query.wb);
+  if (!Number.isSafeInteger(wb) || wb < 100000) return res.status(400).json({ success: false });
+  try {
+    const r = await pool.query(`SELECT id, wb_id, name, price, category, image_url, fallback_url, description, source_url FROM products WHERE wb_id = $1 AND is_active = TRUE`, [wb]);
+    if (!r.rows.length || isUnderwear(r.rows[0].name)) return res.json({ success: false });
+    res.json({ success: true, item: r.rows[0] });
+  } catch (e) { res.status(500).json({ success: false }); }
+});
+
 app.get('/api/settings', async (_req, res) => {
   try {
     const maintenance = await isMaintenanceMode();
@@ -929,6 +913,47 @@ async function cropGarmentByCategory(imageUrl, category) {
   }
 }
 
+// ============================================================
+// 🛡 ЗАЩИТА ПРИМЕРОК: проверка входных данных + атомарное списание
+// Раньше проверка баланса и списание были в разные моменты, и можно было
+// отправить много запросов одновременно и получить примерки бесплатно (а платишь ты fal.ai).
+// ============================================================
+const tryonLocks = new Set(); // одна примерка за раз на человека
+
+function isValidHumanImg(v) { return typeof v === 'string' && v.startsWith('data:image/') && v.length < 4_000_000; }
+function isSafePublicUrl(u) {
+  try {
+    const x = new URL(u);
+    if (x.protocol !== 'https:' && x.protocol !== 'http:') return false;
+    const h = x.hostname.toLowerCase();
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
+    if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+    if (h === '::1' || h.startsWith('[')) return false;
+    return u.length < 800;
+  } catch { return false; }
+}
+function isValidGarment(v) {
+  if (typeof v !== 'string') return false;
+  if (v.startsWith('data:image/')) return v.length < 4_000_000;
+  return isSafePublicUrl(v);
+}
+
+// Списать 1 примерку: 'unlimited' | 'sub' | 'bal' | null (если нет попыток)
+async function reserveOneTry(tgId) {
+  const un = await pool.query('SELECT (unlimited_until IS NOT NULL AND unlimited_until > NOW()) AS u FROM users WHERE tg_id = $1', [tgId]);
+  if (un.rows[0]?.u) return 'unlimited';
+  const sub = await pool.query('UPDATE users SET sub_tries_left = sub_tries_left - 1 WHERE tg_id = $1 AND sub_tries_left > 0 AND sub_expires_at > NOW() RETURNING 1', [tgId]);
+  if (sub.rowCount) return 'sub';
+  const bal = await pool.query('UPDATE users SET balance = balance - 1 WHERE tg_id = $1 AND balance > 0 RETURNING 1', [tgId]);
+  if (bal.rowCount) return 'bal';
+  return null;
+}
+// Вернуть примерку, если генерация не удалась
+async function refundTry(tgId, src) {
+  if (src === 'sub') await pool.query('UPDATE users SET sub_tries_left = sub_tries_left + 1 WHERE tg_id = $1', [tgId]);
+  else if (src === 'bal') await pool.query('UPDATE users SET balance = balance + 1 WHERE tg_id = $1', [tgId]);
+}
+
 async function runFalTryon({ humanImg, garmentUrl, category }) {
   let cleanGarmentUrl = garmentUrl;
   if (typeof cleanGarmentUrl === 'string') {
@@ -1001,19 +1026,21 @@ app.post('/api/tryon', async (req, res) => {
   const tgUser = verifyTelegramInitData(initData);
   if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
   const tgId = tgUser.id;
-  if (!humanImg || !garmentUrl) return res.status(400).json({ error: 'Нет фото или товара' });
+  if (!isValidHumanImg(humanImg) || !isValidGarment(garmentUrl)) return res.status(400).json({ error: 'Нет фото или товара' });
+  if (tryonLocks.has(tgId)) return res.status(429).json({ error: 'Подожди, предыдущая примерка ещё делается' });
+  tryonLocks.add(tgId);
+  let src = null;
   try {
     if (await checkAbuse(tgId)) return res.status(403).json({ error: 'Заблокировано' });
-    const u = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
+    const u = await pool.query('SELECT is_banned FROM users WHERE tg_id = $1', [tgId]);
     if (!u.rows.length) return res.status(404).json({ error: 'User not found' });
-    const user = u.rows[0];
-    if (user.is_banned) return res.status(403).json({ error: 'Вы заблокированы' });
-    const hasUnlimited = user.unlimited_until && new Date(user.unlimited_until) > new Date();
-    const subActive = user.sub_tries_left > 0 && user.sub_expires_at && new Date(user.sub_expires_at) > new Date();     if (!hasUnlimited && user.balance <= 0 && !subActive) return res.status(402).json({ error: 'Нет попыток' });
+    if (u.rows[0].is_banned) return res.status(403).json({ error: 'Вы заблокированы' });
+    src = await reserveOneTry(tgId);                       // списываем ДО генерации
+    if (!src) return res.status(402).json({ error: 'Нет попыток' });
     const { url: resultUrl, model } = await runFalTryon({ humanImg, garmentUrl, category });
     await logGeneration(tgId, model, !!resultUrl, itemId);
-    if (!resultUrl) return res.json({ success: false, error: 'Не получилось. Попробуй другое фото.' });
-    if (!hasUnlimited) {       const subCheck = await pool.query('SELECT sub_tries_left, sub_expires_at FROM users WHERE tg_id = $1', [tgId]);       const usr = subCheck.rows[0] || {};       const isSubActive = usr.sub_tries_left > 0 && usr.sub_expires_at && new Date(usr.sub_expires_at) > new Date();       if (isSubActive) {         await pool.query('UPDATE users SET sub_tries_left = sub_tries_left - 1 WHERE tg_id = $1', [tgId]);       } else {         await pool.query('UPDATE users SET balance = balance - 1 WHERE tg_id = $1', [tgId]);       }     }
+    if (!resultUrl) { await refundTry(tgId, src); src = null; return res.json({ success: false, error: 'Не получилось. Попробуй другое фото.' }); }
+    src = null;                                            // успех — списание остаётся
     const snap = itemId ? (await pool.query('SELECT wb_id, name, image_url FROM products WHERE id = $1', [itemId])).rows[0] || {} : {};
     await pool.query(`INSERT INTO tryon_history (user_id, product_id, product_wb_id, product_name, product_image, result_url, is_mock, category) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [tgId, itemId ? Number(itemId) : null, snap.wb_id || null, snap.name || null, snap.image_url || null, resultUrl, false, category || null]);
     const total = await pool.query('SELECT COUNT(*)::int AS c FROM tryon_history WHERE user_id = $1', [tgId]);
@@ -1025,15 +1052,12 @@ app.post('/api/tryon', async (req, res) => {
     // 👥 первая успешная примерка приглашённого засчитывает приглашение (идемпотентно)
     await referrals.confirmOnFirstTryon(tgId);
     res.json({ success: true, resultUrl, model });
-    } catch (e) {
+  } catch (e) {
+    if (src) await refundTry(tgId, src).catch(() => {});
     const uctx = extractUserContext(initData);
-    logError('tryon', e.message, null, {
-      ...(uctx || {}),
-      action: 'Примерка товара',
-      item_id: itemId,
-    });
+    logError('tryon', e.message, null, { ...(uctx || {}), action: 'Примерка товара', item_id: itemId });
     res.json({ success: false, error: 'Что-то пошло не так.' });
-  }
+  } finally { tryonLocks.delete(tgId); }
 });
 // Артикул из чего угодно: ссылка, ссылка с текстом вокруг или просто цифры
 function parseWbId(text) {
@@ -1060,31 +1084,31 @@ app.post('/api/tryon-by-link', async (req, res) => {
   const tgUser = verifyTelegramInitData(initData);
   if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
   const tgId = tgUser.id;
-  if (!humanImg || !wbLink) return res.status(400).json({ error: 'Нужно фото и ссылка' });
+  if (!isValidHumanImg(humanImg) || !wbLink) return res.status(400).json({ error: 'Нужно фото и ссылка' });
   const wbId = parseWbId(wbLink);
   if (!wbId) return res.status(400).json({ error: 'Не нашёл артикул. Вставь ссылку или цифры артикула' });
+  if (tryonLocks.has(tgId)) return res.status(429).json({ error: 'Подожди, предыдущая примерка ещё делается' });
+  tryonLocks.add(tgId);
+  let src = null;
   try {
     if (await checkAbuse(tgId)) return res.status(403).json({ error: 'Заблокировано' });
-    const u = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
+    const u = await pool.query('SELECT is_banned FROM users WHERE tg_id = $1', [tgId]);
     if (!u.rows.length) return res.status(404).json({ error: 'User not found' });
-    const user = u.rows[0];
-    if (user.is_banned) return res.status(403).json({ error: 'Заблокированы' });
-    const hasUnlimited = user.unlimited_until && new Date(user.unlimited_until) > new Date();
-    const subActive = user.sub_tries_left > 0 && user.sub_expires_at && new Date(user.sub_expires_at) > new Date();
-    if (!hasUnlimited && user.balance <= 0 && !subActive) return res.status(402).json({ error: 'Нет попыток' });
+    if (u.rows[0].is_banned) return res.status(403).json({ error: 'Заблокированы' });
     const info = await fetchWBProductInfo(wbId);
+    if (info?.name && isUnderwear(info.name)) return res.json({ success: false, error: 'Такие товары не примеряем 🙈 Выбери одежду' });
     const garmentUrl = await findWbImage(wbId);
     if (!garmentUrl) return res.json({ success: false, error: 'Не нашёл фото этого товара. Проверь артикул' });
     const productName = info?.name || `Товар ${wbId}`;
-        const { url: resultUrl, model } = await runFalTryon({ humanImg, garmentUrl, category: 'all' });
+    src = await reserveOneTry(tgId);                       // списываем ДО генерации
+    if (!src) return res.status(402).json({ error: 'Нет попыток' });
+    const { url: resultUrl, model } = await runFalTryon({ humanImg, garmentUrl, category: 'all' });
     await logGeneration(tgId, model, !!resultUrl, null);
     if (!resultUrl) {
-      return res.json({
-        success: false,
-        error: 'Не удалось создать примерку. Попробуй другое фото (чёткое, в полный рост) или выбери другой товар.',
-      });
+      await refundTry(tgId, src); src = null;
+      return res.json({ success: false, error: 'Не удалось создать примерку. Попробуй другое фото (чёткое, в полный рост) или выбери другой товар.' });
     }
-    if (!hasUnlimited) await pool.query(subActive ? 'UPDATE users SET sub_tries_left = GREATEST(0, sub_tries_left - 1) WHERE tg_id = $1' : 'UPDATE users SET balance = GREATEST(0, balance - 1) WHERE tg_id = $1', [tgId]);
+    src = null;
     await pool.query(`INSERT INTO tryon_history (user_id, product_wb_id, product_name, product_image, result_url, is_mock) VALUES ($1,$2,$3,$4,$5,$6)`, [tgId, wbId, productName, garmentUrl, resultUrl, false]);
     await giveAchievement(tgId, 'own_product');
     await referrals.confirmOnFirstTryon(tgId);
@@ -1093,7 +1117,10 @@ app.post('/api/tryon-by-link', async (req, res) => {
         { inline_keyboard: [[{ text: '🛍 Открыть Style Room', web_app: { url: FRONT_URL } }]] });
     } catch {}
     res.json({ success: true, resultUrl, productName });
-  } catch (e) { logError('tryon-by-link', e.message); res.json({ success: false, error: 'Что-то пошло не так.' }); }
+  } catch (e) {
+    if (src) await refundTry(tgId, src).catch(() => {});
+    logError('tryon-by-link', e.message); res.json({ success: false, error: 'Что-то пошло не так.' });
+  } finally { tryonLocks.delete(tgId); }
 });
 
 app.post('/api/tryon-multi', async (req, res) => {
@@ -1102,21 +1129,27 @@ app.post('/api/tryon-multi', async (req, res) => {
   if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
   const tgId = tgUser.id;
   if (!Array.isArray(items) || items.length < 2 || items.length > 3) return res.status(400).json({ error: 'Нужно 2–3 вещи' });
+  if (!isValidHumanImg(humanImg) || !items.every((i) => i && isValidGarment(i.image_url))) return res.status(400).json({ error: 'Нет фото или товаров' });
   const cats = items.map(i => i.category);
   const uniqCats = new Set(cats);
   if (uniqCats.size !== cats.length) return res.status(400).json({ error: 'Можно примерять вместе только товары из разных категорий' });
   if (cats.filter(c => c === 'suit').length > 0 && cats.filter(c => ['top','bottom'].includes(c)).length > 0) {
     return res.status(400).json({ error: 'Костюм не сочетается с верхом или низом. Выбери другое' });
   }
+  if (tryonLocks.has(tgId)) return res.status(429).json({ error: 'Подожди, предыдущая примерка ещё делается' });
+  tryonLocks.add(tgId);
+  const srcs = [];
   try {
     if (await checkAbuse(tgId)) return res.status(403).json({ error: 'Заблокировано' });
-    const u = await pool.query('SELECT * FROM users WHERE tg_id = $1', [tgId]);
+    const u = await pool.query('SELECT is_banned FROM users WHERE tg_id = $1', [tgId]);
     if (!u.rows.length) return res.status(404).json({ error: 'User not found' });
-    const user = u.rows[0];
-    if (user.is_banned) return res.status(403).json({ error: 'Заблокированы' });
-    const hasUnlimited = user.unlimited_until && new Date(user.unlimited_until) > new Date();
+    if (u.rows[0].is_banned) return res.status(403).json({ error: 'Заблокированы' });
     const need = items.length;
-    const subAvail = (user.sub_tries_left || 0) + (user.balance || 0);     if (!hasUnlimited && subAvail < need) return res.status(402).json({ error: `Нужно ${need} попыток` });
+    for (let k = 0; k < need; k++) {                      // списываем все нужные ДО генерации
+      const s1 = await reserveOneTry(tgId);
+      if (!s1) { for (const x of srcs) await refundTry(tgId, x); srcs.length = 0; return res.status(402).json({ error: `Нужно ${need} попыток` }); }
+      srcs.push(s1);
+    }
     const results = []; let prevImg = humanImg; let success = 0;
     for (const item of items) {
       const { url, model } = await runFalTryon({ humanImg: prevImg, garmentUrl: item.image_url, category: item.category });
@@ -1124,7 +1157,8 @@ app.post('/api/tryon-multi', async (req, res) => {
       if (url) { results.push({ itemId: item.id, name: item.name, url }); prevImg = url; success++; }
       else results.push({ itemId: item.id, name: item.name, url: null });
     }
-    if (!hasUnlimited && success > 0) {       const subLeft = user.sub_tries_left || 0;       const fromSub = Math.min(subLeft, success);       const fromBalance = success - fromSub;       if (fromSub > 0) await pool.query('UPDATE users SET sub_tries_left = GREATEST(0, sub_tries_left - $1) WHERE tg_id = $2', [fromSub, tgId]);       if (fromBalance > 0) await pool.query('UPDATE users SET balance = GREATEST(0, balance - $1) WHERE tg_id = $2', [fromBalance, tgId]);     }
+    for (const x of srcs.slice(success)) await refundTry(tgId, x); // за неудачные возвращаем
+    srcs.length = 0;
     for (const r of results) {
       if (r.url) await pool.query(`INSERT INTO tryon_history (user_id, product_id, product_name, result_url, is_mock) VALUES ($1,$2,$3,$4,$5)`, [tgId, r.itemId || null, r.name || null, r.url, false]);
     }
@@ -1132,132 +1166,11 @@ app.post('/api/tryon-multi', async (req, res) => {
     if (success > 0) await referrals.confirmOnFirstTryon(tgId);
     if (success === 0) return res.json({ success: false, error: 'Не получилось.' });
     res.json({ success: true, results, charged: success });
-  } catch (e) { logError('tryon-multi', e.message); res.json({ success: false, error: 'Что-то пошло не так.' }); }
-});
-
-// ============================================================
-// СЕРИЯ — тик таймера (вызывается каждые 30 сек с фронта)
-// ============================================================
-app.post('/api/streak/tick', async (req, res) => {
-  const { initData, seconds } = req.body;
-  const tgUser = verifyTelegramInitData(initData);
-  if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
-  const sec = Math.max(0, Math.min(60, Number(seconds) || 0));
-  try {
-    const today = new Date().toISOString().slice(0, 10);
-    const r = await pool.query(
-      'SELECT streak_seconds_today, streak_timer_date, streak_days, streak_last_counted FROM users WHERE tg_id = $1',
-      [tgUser.id]
-    );
-    const u = r.rows[0];
-    if (!u) return res.status(404).json({ error: 'User not found' });
-
-    const lastTimerDate = u.streak_timer_date ? new Date(u.streak_timer_date).toISOString().slice(0, 10) : null;
-    const currentSeconds = (lastTimerDate === today) ? (u.streak_seconds_today || 0) : 0;
-    const newSeconds = Math.min(600, currentSeconds + sec);
-
-    const REACHED = newSeconds >= 600;
-    const wasAlready = currentSeconds >= 600;
-
-    await pool.query(
-      'UPDATE users SET streak_seconds_today = $1, streak_timer_date = CURRENT_DATE WHERE tg_id = $2',
-      [newSeconds, tgUser.id]
-    );
-
-    let streakDays = u.streak_days || 0;
-    let rewarded = false;
-    let just_completed = false;
-
-    if (REACHED && !wasAlready) {
-      just_completed = true;
-      const lastCounted = u.streak_last_counted ? new Date(u.streak_last_counted).toISOString().slice(0, 10) : null;
-      const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-
-      // Сгорание серии если пропущен день
-      if (lastCounted && lastCounted !== today && lastCounted !== yesterday) {
-        streakDays = 0;
-      }
-
-      // Серия стартует: если вчера не было — начинается с 1
-      let newStreakDays;
-      if (lastCounted === yesterday) {
-        newStreakDays = streakDays + 1;
-      } else {
-        newStreakDays = 1;
-      }
-
-      await pool.query(
-        'UPDATE users SET streak_days = $1, streak_last_counted = CURRENT_DATE WHERE tg_id = $2',
-        [newStreakDays, tgUser.id]
-      );
-
-      streakDays = newStreakDays;
-
-      const dayInCycle = ((newStreakDays - 1) % 5) + 1;
-      let reward = { enabled: true, tries: 0, own_tries: 0, text: '' };
-      try {
-        const rr = await pool.query('SELECT * FROM streak_rewards WHERE day = $1', [dayInCycle]);
-        if (rr.rows.length) reward = rr.rows[0];
-      } catch {}
-
-           if (reward.enabled && reward.tries > 0) {
-        await pool.query('UPDATE users SET balance = balance + $1 WHERE tg_id = $2', [reward.tries, tgUser.id]);
-        const msg = reward.text || `🔥 Серия ${newStreakDays} · +${reward.tries}`;
-        sendMessage(tgUser.id, `🔥 <b>Серия ${newStreakDays} дней!</b>\n\n${msg}`).catch(() => {});
-        rewarded = true;
-      }
-
-      if (newStreakDays === 3) await giveAchievement(tgUser.id, 'streak_3');
-      if (newStreakDays === 5) await giveAchievement(tgUser.id, 'streak_5');
-      if (newStreakDays === 7) await giveAchievement(tgUser.id, 'streak_7');
-    }
-
-    res.json({
-      success: true,
-      seconds_today: newSeconds,
-      streak_days: streakDays,
-      reached_ten_min: REACHED,
-      rewarded,
-      just_completed,
-    });
   } catch (e) {
-    logError('streak-tick', e.message);
-    res.status(500).json({ error: e.message });
-  }
+    for (const x of srcs) await refundTry(tgId, x).catch(() => {});
+    logError('tryon-multi', e.message); res.json({ success: false, error: 'Что-то пошло не так.' });
+  } finally { tryonLocks.delete(tgId); }
 });
-
-// ============================================================
-// СЕРИЯ — статус (для отображения при загрузке)
-// ============================================================
-app.post('/api/streak/status', async (req, res) => {
-  const { initData } = req.body;
-  const tgUser = verifyTelegramInitData(initData);
-  if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
-  try {
-    const today = new Date().toISOString().slice(0, 10);
-    const r = await pool.query(
-      'SELECT streak_seconds_today, streak_timer_date, streak_days FROM users WHERE tg_id = $1',
-      [tgUser.id]
-    );
-    const u = r.rows[0];
-    if (!u) return res.status(404).json({ error: 'User not found' });
-
-    const lastTimerDate = u.streak_timer_date ? new Date(u.streak_timer_date).toISOString().slice(0, 10) : null;
-    const secondsToday = (lastTimerDate === today) ? (u.streak_seconds_today || 0) : 0;
-
-    res.json({
-      success: true,
-      seconds_today: secondsToday,
-      seconds_left: Math.max(0, 600 - secondsToday),
-      streak_days: u.streak_days || 0,
-      reached_ten_min: secondsToday >= 600,
-    });
-  } catch (e) {
-    logError('streak-status', e.message);
-    res.status(500).json({ error: e.message });
-  }
-});
-
 
 app.post('/api/history', async (req, res) => {
   const { initData } = req.body;
@@ -1446,12 +1359,9 @@ function massMenuKeyboard() {
     ],
   };
 }
-function globalsKeyboard(streakEnabled) {
+function globalsKeyboard() {
   return {
     inline_keyboard: [
-      [{ text: '📅 Ежедневный бонус', callback_data: 'adm_set_daily' }],
-      [{ text: '🔥 Награда за стрик', callback_data: 'adm_set_streak' }],
-      [{ text: streakEnabled ? '🔥 Стрик: ВКЛ ✅' : '🔥 Стрик: ВЫКЛ ❌', callback_data: 'adm_toggle_streak' }],
       [{ text: '👥 Бонус за друга', callback_data: 'adm_set_ref' }],
       [{ text: '📩 Одноразовое сообщение', callback_data: 'adm_set_otm' }],
       [{ text: '← Назад', callback_data: 'adm_back' }],
@@ -1568,24 +1478,16 @@ async function handleCallback(cb) {
 
   // ГЛОБАЛЬНЫЕ НАСТРОЙКИ
   if (data === 'adm_globals') {
-    const streakEnabled = await isStreakEnabled();
     const sb = await getSetting('start_balance', '2');
-    const db = await getSetting('daily_bonus', '1');
-    const sr = await getSetting('streak_reward_own', '3');
     const rb = await getSetting('ref_bonus', '1');
     const otm = await getSetting('one_time_message', '');
-    return editMessage(chatId, messageId, `⚙️ <b>Настройки</b>\n\n📅 Ежедневный: <b>${db}</b>\n🔥 Стрик: <b>${streakEnabled ? 'ВКЛ' : 'ВЫКЛ'}</b>\n   Награда: <b>${sr}</b> своих\n👥 Реферал: <b>${rb}</b>\n📩 Одноразовое: ${otm ? '<i>задано</i>' : '<i>пусто</i>'}`, globalsKeyboard(streakEnabled));
+    return editMessage(chatId, messageId, `⚙️ <b>Настройки</b>\n\n👥 Реферал: <b>${rb}</b>\n📩 Одноразовое: ${otm ? '<i>задано</i>' : '<i>пусто</i>'}`, globalsKeyboard());
   }
-  if (['adm_set_start','adm_set_daily','adm_set_streak','adm_set_ref','adm_set_otm'].includes(data)) {
-    const key = data === 'adm_set_start' ? 'start_balance' : data === 'adm_set_daily' ? 'daily_bonus' : data === 'adm_set_streak' ? 'streak_reward_own' : data === 'adm_set_ref' ? 'ref_bonus' : 'one_time_message';
+  if (['adm_set_start','adm_set_ref','adm_set_otm'].includes(data)) {
+    const key = data === 'adm_set_start' ? 'start_balance' : data === 'adm_set_ref' ? 'ref_bonus' : 'one_time_message';
     awaitingGlobalValue.set(userId, key);
     const labels = { start_balance: 'стартовый баланс', daily_bonus: 'ежедневный бонус', streak_reward_own: 'награда за стрик', ref_bonus: 'бонус за друга', one_time_message: 'одноразовое сообщение (или "-" чтобы очистить)' };
     return editMessage(chatId, messageId, `✏️ Введи: <b>${labels[key]}</b>`, { inline_keyboard: [[{ text: '❌', callback_data: 'adm_globals' }]] });
-  }
-  if (data === 'adm_toggle_streak') {
-    const cur = await isStreakEnabled();
-    await setSetting('streak_enabled', cur ? 'false' : 'true');
-    return editMessage(chatId, messageId, `🔥 Стрик ${cur ? 'ВЫКЛЮЧЕН' : 'ВКЛЮЧЁН'}. Число у юзеров сохранено.`, globalsKeyboard(!cur));
   }
 
   // ПОПОЛНИТЬ КАТАЛОГ
@@ -1808,7 +1710,7 @@ async function showUserCard(chatId, messageId, tgId, toast = null) {
     if (u.is_admin) text += ` 👑`;
     if (u.is_banned) text += `\n🚫 Забанен: ${u.ban_reason || '—'}`;
     text += `\n\n✨ Обычных: <b>${u.balance}</b>\n🎨 Примерок: <b>${u.total_tryons}</b>\n`;
-    text += `❤️ Избранное: <b>${u.fav_cnt}</b>\n🔥 Стрик: <b>${u.streak_days || 0}</b> дн.\n`;
+    text += `❤️ Избранное: <b>${u.fav_cnt}</b>\n`;
     text += `💰 Потратил: <b>$${Number(u.spent_usd).toFixed(2)}</b>\n`;
     text += `💎 Оплатил: <b>${u.stars_paid}</b>⭐️`;
     const kb = userActionsKeyboard(tgId, u.is_banned, u.is_admin);
@@ -1824,15 +1726,13 @@ async function handleGlobalValue(msg) {
   if (key === 'one_time_message') {
     const clean = val === '-' ? '' : val.slice(0, 500);
     await setSetting('one_time_message', clean);
-    const streakEnabled = await isStreakEnabled();
-    await sendMessage(msg.chat.id, clean ? `✅ Сообщение сохранено:\n\n<i>${clean}</i>` : `✅ Очищено`, globalsKeyboard(streakEnabled));
+    await sendMessage(msg.chat.id, clean ? `✅ Сообщение сохранено:\n\n<i>${clean}</i>` : `✅ Очищено`, globalsKeyboard());
     return true;
   }
   if (!/^-?\d+$/.test(val)) { await sendMessage(msg.chat.id, '❌ Введи число'); return true; }
   await setSetting(key, val);
   const labels = { start_balance: 'Стартовый баланс', daily_bonus: 'Ежедневный бонус', streak_reward_own: 'Награда за стрик', ref_bonus: 'Бонус за друга' };
-  const streakEnabled = await isStreakEnabled();
-  await sendMessage(msg.chat.id, `✅ ${labels[key] || key} = <b>${val}</b>`, globalsKeyboard(streakEnabled));
+  await sendMessage(msg.chat.id, `✅ ${labels[key] || key} = <b>${val}</b>`, globalsKeyboard());
   return true;
 }
 async function handleMassAction(msg) {
@@ -1980,8 +1880,43 @@ async function handlePromoCustom(msg) {
   return say(`✅ <code>${st.code}</code>`, { inline_keyboard: [[{ text: '🎟', callback_data: 'adm_promo' }]] });
 }
 
+// ============================================================
+// 📈 РОСТ: команды админа для соцсетей
+//   /link 12345678   — ссылки на вещь для YouTube Shorts / TikTok / Threads / Instagram
+//   /src             — сколько людей пришло из каждой соцсети и сколько дошло до примерки
+// ============================================================
+const SRC_NAMES = { yt: 'YouTube Shorts', tt: 'TikTok', th: 'Threads', ig: 'Instagram', sh: 'Кнопка «Поделиться»', st: 'Сторис', organic: 'Без метки' };
+async function handleGrowthCommands(msg, text) {
+  const chatId = msg.chat.id;
+  if (text === '/src') {
+    const r = await pool.query(`SELECT COALESCE(u.src,'organic') AS s, COUNT(*)::int AS users,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM tryon_history t WHERE t.user_id = u.tg_id))::int AS tried,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM payments p WHERE p.tg_id = u.tg_id))::int AS paid
+      FROM users u WHERE u.created_at > NOW() - INTERVAL '30 days' GROUP BY 1 ORDER BY users DESC`);
+    let m = '📈 <b>Откуда приходят (30 дней)</b>\n\n';
+    if (!r.rows.length) m += 'Пока пусто.';
+    for (const x of r.rows) m += `<b>${SRC_NAMES[x.s] || x.s}</b>: ${x.users} чел. · дошли до примерки ${x.tried} · купили ${x.paid}\n`;
+    return void (await sendMessage(chatId, m));
+  }
+  const wb = parseWbId(text.replace('/link', ''));
+  if (!wb) return void (await sendMessage(chatId, 'Пришли так: <code>/link 12345678</code> (артикул или ссылка WB)'));
+  let row = (await pool.query('SELECT name, is_active FROM products WHERE wb_id = $1', [wb])).rows[0];
+  if (!row || !row.is_active) {
+    const info = await fetchWBProductInfo(wb);
+    if (!info) return void (await sendMessage(chatId, '❌ Не нашёл этот товар на WB'));
+    if (isUnderwear(info.name)) return void (await sendMessage(chatId, '❌ Это бельё — такие вещи не добавляем'));
+    await pool.query(`INSERT INTO products (wb_id, name, price, category, image_url, fallback_url, is_active, source, description, source_url, updated_at, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,TRUE,'manual',$7,$8,NOW(),NOW()) ON CONFLICT (wb_id) DO UPDATE SET is_active = TRUE, updated_at = NOW()`,
+      [wb, info.name, info.price, guessCategory(info.name), primaryImageUrl(wb), fallbackImageUrl(wb), info.description || info.name, `https://www.wildberries.ru/catalog/${wb}/detail.aspx`]);
+    row = { name: info.name };
+  }
+  const L = (c) => `https://t.me/${BOT_NAME}/app?startapp=p${wb}_s${c}`;
+  await sendMessage(chatId, `🔗 <b>${String(row.name).slice(0, 60)}</b>\n\nПри переходе приложение сразу откроет эту вещь.\n\n▶️ YouTube Shorts:\n${L('yt')}\n\n🎵 TikTok:\n${L('tt')}\n\n🧵 Threads:\n${L('th')}\n\n📷 Instagram:\n${L('ig')}`);
+}
+
 app.post('/api/webhook/telegram', async (req, res) => {
-  const update = req.body;
+  if (WEBHOOK_SECRET && req.get('x-telegram-bot-api-secret-token') !== WEBHOOK_SECRET) return res.sendStatus(403);
+  const update = req.body || {};
   if (update.pre_checkout_query) { await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/answerPreCheckoutQuery`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pre_checkout_query_id: update.pre_checkout_query.id, ok: true }) }); return res.sendStatus(200); }
   if (update.callback_query) { try { await handleCallback(update.callback_query); } catch (e) { logError('callback', e.message); } return res.sendStatus(200); }
   if (update.message?.photo) { try { await handleBroadcastPhoto(update.message); } catch (e) { logError('broadcast-photo', e.message); } return res.sendStatus(200); }
@@ -2002,6 +1937,7 @@ app.post('/api/webhook/telegram', async (req, res) => {
     if (await handleRemoveLinksText(update.message).catch(() => false)) return res.sendStatus(200);
     if (await handleProductAction(update.message).catch(() => false)) return res.sendStatus(200);
     if (await handlePromoCustom(update.message).catch(() => false)) return res.sendStatus(200);
+    if ((text === '/src' || text.startsWith('/link')) && await isAdmin(update.message.from.id)) { await handleGrowthCommands(update.message, text).catch((e) => sendMessage(update.message.chat.id, '❌ ' + e.message)); return res.sendStatus(200); }
     if (text === '/refaudit' && await isAdmin(update.message.from.id)) { await sendMessage(update.message.chat.id, await referrals.auditText().catch((e) => '❌ ' + e.message)); return res.sendStatus(200); }
     if (text === '/admin' || text === '/start' || text === '/menu' || text.startsWith('/start ')) { await handleStart(update.message); return res.sendStatus(200); }
     if (text === '/privacy') { await sendMessage(update.message.chat.id, `📄 Политика конфиденциальности\n\nСобираем: Telegram ID, имя, @username, фото (не сохраняются).\nПередаём: только fal.ai.\nУдаление: напиши администратору.`); return res.sendStatus(200); }
@@ -2015,13 +1951,13 @@ app.post('/api/webhook/telegram', async (req, res) => {
     const chargeId = pay.telegram_payment_charge_id;
 
     try {
-      const dup = await pool.query('SELECT 1 FROM payments WHERE charge_id = $1', [chargeId]);
+      // вставка только если такого платежа ещё нет (защита от двойного зачисления)
+      const ins = await pool.query(
+        'INSERT INTO payments (charge_id, tg_id, product, stars) SELECT $1::text, $2::bigint, $3::text, $4::int WHERE NOT EXISTS (SELECT 1 FROM payments WHERE charge_id = $1::text) RETURNING 1',
+        [chargeId, tgId, productType, pay.total_amount]
+      );
 
-      if (!dup.rows.length) {
-        await pool.query(
-          'INSERT INTO payments (charge_id, tg_id, product, stars) VALUES ($1,$2,$3,$4)',
-          [chargeId, tgId, productType, pay.total_amount]
-        );
+      if (ins.rowCount) {
 
         if (productType === 'pack10') {
           await pool.query('UPDATE users SET balance = balance + 10 WHERE tg_id = $1', [tgId]);
@@ -2255,7 +2191,7 @@ app.get('/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
 
 // === КРОНЫ (урезаны чтобы не жечь часы Render) ===
 // Пополнение каталога: раз в сутки в 3:00 ночи
-cron.schedule('0 3 * * *', () => { refreshCatalog(); });
+cron.schedule('0 3 * * *', () => { refreshCatalog().then(() => deactivateBlockedProducts(pool)).catch(() => {}); });
 
 // Проверка битых: раз в неделю (вс 4:00)
 cron.schedule('0 4 * * 0', () => { checkBrokenProducts(); });
@@ -2285,7 +2221,7 @@ cron.schedule('*/10 * * * *', async () => {
   } catch (e) { console.error('[cron-broadcast]', e.message); }
 });
 
-pool.query('SELECT COUNT(*)::int AS c FROM products').then(r => { if (r.rows[0].c === 0) refreshCatalog(); }).catch(() => {});
+pool.query('SELECT COUNT(*)::int AS c FROM products').then(r => { if (r.rows[0].c === 0) return refreshCatalog(); }).catch(() => {}).finally(() => deactivateBlockedProducts(pool)); // при каждом запуске скрываем бельё и лишнее
 // ============================================================
 // ПОИСК: сортировка по совпадениям + морфология
 // ============================================================
@@ -2368,41 +2304,6 @@ app.get('/api/search', async (req, res) => {
     } catch (e2) {
       res.status(500).json({ error: 'Server error' });
     }
-  }
-});
-
-// ============================================================
-// СЕРИЯ — награды по дням (админ + клиент)
-// ============================================================
-app.get('/api/streak-rewards', async (req, res) => {
-  try {
-    const r = await pool.query('SELECT day, enabled, tries, own_tries, text FROM streak_rewards ORDER BY day ASC');
-    res.json({ success: true, rewards: r.rows });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/admin/streak-rewards/update', async (req, res) => {
-  const { initData, day, enabled, tries, own_tries, text } = req.body;
-  const tgUser = verifyTelegramInitData(initData);
-  if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
-  if (!(await isAdmin(tgUser.id))) return res.status(403).json({ error: 'Forbidden' });
-  if (![1,2,3,4,5].includes(Number(day))) return res.status(400).json({ error: 'day 1-5' });
-  try {
-    await pool.query(
-      `INSERT INTO streak_rewards (day, enabled, tries, own_tries, text, updated_at)
-       VALUES ($1,$2,$3,$4,$5,NOW())
-       ON CONFLICT (day) DO UPDATE SET
-         enabled=EXCLUDED.enabled,
-         tries=EXCLUDED.tries,
-         own_tries=EXCLUDED.own_tries,
-         text=EXCLUDED.text,
-         updated_at=NOW()`,
-      [Number(day), !!enabled, Number(tries) || 0, Number(own_tries) || 0, String(text || '').slice(0, 100)]
-    );
-    res.json({ success: true });
-  } catch (e) {
-    logError('streak-rewards-update', e.message);
-    res.status(500).json({ error: e.message });
   }
 });
 
@@ -2548,23 +2449,6 @@ app.post('/api/save-personalization', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-app.post('/debug-auth', (req, res) => {
-  const initData = (req.body && req.body.initData) || '';
-  const p = new URLSearchParams(initData);
-  const hash = p.get('hash') || '';
-  p.delete('hash');
-  const str = [...p.entries()].sort().map(([k, v]) => `${k}=${v}`).join('\n');
-  const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
-  const calc = crypto.createHmac('sha256', key).update(str).digest('hex');
-  res.json({
-    hasToken: !!BOT_TOKEN,
-    tokenPrefix: BOT_TOKEN ? BOT_TOKEN.slice(0, 12) + '…' : null,
-    tokenLength: BOT_TOKEN ? BOT_TOKEN.length : 0,
-    initDataLength: initData.length,
-    hashMatch: hash === calc,
-  });
-});
-
 // ============================================================
 // ПЕРСОНАЛЬНЫЙ КАТАЛОГ (уже учитывает тест)
 // ============================================================
