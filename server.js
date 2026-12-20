@@ -1960,7 +1960,8 @@ app.post('/api/webhook/telegram', async (req, res) => {
       if (ins.rowCount) {
         // 💸 кэшбэк пригласившему и бонус другу (работает, только если покупатель пришёл по приглашению)
         const paidStars = Number(pay.total_amount) || 0;
-        const refPromise = () => referrals.onPurchase({ buyerId: tgId, chargeId, stars: paidStars, productType }).catch(() => {});
+        const paidTries = productType === 'pack10' ? 10 : (productType === 'custom_tries' || productType === 'custom_own_tries') ? (Number(parts[2]) || 1) : 0;
+        const refPromise = () => referrals.onPurchase({ buyerId: tgId, chargeId, stars: paidStars, productType, tries: paidTries }).catch(() => {});
 
         if (productType === 'pack10') {
           await pool.query('UPDATE users SET balance = balance + 10 WHERE tg_id = $1', [tgId]);
