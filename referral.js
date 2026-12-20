@@ -47,6 +47,24 @@ export const REF_CONFIG = {
   MILESTONE_REWARD: 0,
 };
 
+// 🎡 Колесо бонусов (меняй здесь)
+export const WHEEL_CONFIG = {
+  // w — «вес» приза, сумма весов = 10000 → шанс = w / 100 %. Сейчас среднее ≈ 1.25 бонуса за спин (≈ 0.5 ₽).
+  PRIZES: [
+    { amount: 0,  w: 5200 },
+    { amount: 1,  w: 3000 },
+    { amount: 2,  w: 1000 },
+    { amount: 5,  w: 500 },
+    { amount: 10, w: 250 },
+    { amount: 50, w: 50 },     // джекпот, шанс 0.5%
+  ],
+  MAX_SPINS_PER_DAY: 5,        // всего спинов в сутки (бесплатный + за друзей + платные)
+  MONTHLY_CAP: 100,            // максимум бонусов с колеса на человека за 30 дней
+  PAID_ENABLED: false,         // платные спины (за 1 примерку / 10 бонусов). По умолчанию ВЫКЛ — включай осознанно
+  PAID_BONUSES: 10,            // цена платного спина в бонусах
+  ALMOST_CHANCE: 40,           // % «почти джекпот» (только анимация) при выпадении 0 или 1
+};
+
 // Сколько бонусов даёт k-й засчитанный друг
 export function rewardForPosition(k, C = REF_CONFIG) {
   if (k === C.FIRST_N) return { amount: C.FIRST_REWARD_TOTAL, milestone: false };
@@ -125,6 +143,8 @@ export function expiringWithin(lots, spent, now = new Date(), withinMs = 0) {
 }
 
 const LABELS = {
+  earn_wheel: 'Выигрыш на колесе',
+  wheel_spin: 'Платный спин колеса',
   earn_friend: 'Подарок за 5 друзей',
   earn_purchase: 'Кэшбэк с покупки друга',
   friend_bonus: 'Подарок за первую покупку',
@@ -211,6 +231,18 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
       await pool.query(`INSERT INTO referral_rewards (user_id, referrer_id, position, milestone, amount, seen)
         SELECT invited_id, referrer_id, position, FALSE, 1, TRUE FROM referrals
         WHERE source = 'legacy' AND status = 'confirmed' ON CONFLICT (user_id) DO NOTHING`);
+      // 🎡 колесо
+      await pool.query(`CREATE TABLE IF NOT EXISTS wheel_spins (
+        id SERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        spin_type TEXT NOT NULL,                      -- daily | friend | paid_try | paid_bonus
+        prize INT NOT NULL,
+        credited INT NOT NULL DEFAULT 0,              -- сколько реально начислено (с учётом месячного лимита)
+        is_jackpot BOOLEAN NOT NULL DEFAULT FALSE,
+        is_almost BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS wheel_spins_user_idx ON wheel_spins (user_id, created_at DESC)`);
       console.log('[referral] init ok');
     } catch (e) { console.error('[referral] init', e.message); }
   })();
@@ -620,7 +652,7 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
       await ready;
       const r = await pool.query(
         `SELECT id, amount, type, created_at, expires_at FROM bonus_transactions
-         WHERE user_id = $1 AND type IN ('earn_friend','earn_purchase','friend_bonus','withdraw','convert','expire')
+         WHERE user_id = $1 AND type IN ('earn_friend','earn_purchase','friend_bonus','earn_wheel','wheel_spin','withdraw','convert','expire')
          ORDER BY created_at DESC, id DESC LIMIT 20`, [tgUser.id]);
       res.json({ success: true, items: r.rows.map((x) => ({ ...x, amount: Number(x.amount), label: LABELS[x.type] || x.type })) });
     } catch (e) { logError('referral-history', e.message); res.status(500).json({ error: 'Server error' }); }
@@ -661,6 +693,154 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     }).catch((e) => console.error('[referral] cron не запущен:', e.message));
   }
 
+  // ============================================================
+  // 🎡 КОЛЕСО БОНУСОВ
+  // Приз выбирает ТОЛЬКО сервер (crypto.randomInt), анимация на фронте от него не зависит.
+  // Выигрыш идёт в тот же счёт бонусов (type earn_wheel, живёт 90 дней), 10 бонусов = 1 примерка.
+  // Сутки считаются по Москве. Один пользователь не может крутить параллельно (блокировка строки).
+  // ============================================================
+  const W = WHEEL_CONFIG;
+  const W_TOTAL = W.PRIZES.reduce((s, p) => s + p.w, 0);
+  const W_EV = W.PRIZES.reduce((s, p) => s + p.amount * p.w, 0) / W_TOTAL;
+  const DAY0 = `(date_trunc('day', NOW() AT TIME ZONE 'Europe/Moscow') AT TIME ZONE 'Europe/Moscow')`;
+  const pickPrize = () => {
+    let x = crypto.randomInt(0, W_TOTAL);
+    for (const p of W.PRIZES) { if (x < p.w) return p.amount; x -= p.w; }
+    return 0;
+  };
+  const prizeList = () => W.PRIZES.map((p) => ({ amount: p.amount, chance: p.w / 100 })).sort((a, b) => a.amount - b.amount);
+
+  async function wheelInfo(tgId, db = pool) {
+    await ready;
+    const u = (await db.query('SELECT balance, bonus_balance, is_admin FROM users WHERE tg_id = $1', [tgId])).rows[0] || {};
+    const t = (await db.query(`SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE spin_type = 'daily')::int AS daily FROM wheel_spins WHERE user_id = $1 AND created_at >= ${DAY0}`, [tgId])).rows[0];
+    const nr = (await db.query(`SELECT ${DAY0} + INTERVAL '1 day' AS nr`)).rows[0].nr;
+    const f = (await db.query(`SELECT (SELECT COUNT(*) FROM referrals WHERE referrer_id = $1 AND status = 'confirmed')::int AS conf, (SELECT COUNT(*) FROM wheel_spins WHERE user_id = $1 AND spin_type = 'friend')::int AS used`, [tgId])).rows[0];
+    const m = (await db.query(`SELECT COALESCE(SUM(credited) FILTER (WHERE created_at > NOW() - INTERVAL '30 days'),0)::int AS month, COALESCE(SUM(credited),0)::int AS total FROM wheel_spins WHERE user_id = $1`, [tgId])).rows[0];
+    const days = new Set((await db.query(`SELECT DISTINCT to_char(created_at AT TIME ZONE 'Europe/Moscow', 'YYYY-MM-DD') AS d FROM wheel_spins WHERE user_id = $1 AND created_at > NOW() - INTERVAL '40 days'`, [tgId])).rows.map((x) => x.d));
+    const today = (await db.query(`SELECT to_char(NOW() AT TIME ZONE 'Europe/Moscow', 'YYYY-MM-DD') AS d`)).rows[0].d;
+    let cur = new Date(`${today}T00:00:00Z`), streak = 0;
+    if (!days.has(today)) cur = new Date(cur.getTime() - 86400000);
+    while (days.has(cur.toISOString().slice(0, 10))) { streak++; cur = new Date(cur.getTime() - 86400000); }
+    const soc = (await db.query(`SELECT COUNT(DISTINCT user_id)::int AS c, COALESCE(SUM(credited),0)::int AS s FROM wheel_spins WHERE created_at >= ${DAY0}`)).rows[0];
+    const jp = (await db.query(`SELECT EXTRACT(DAY FROM NOW() - MAX(created_at))::int AS d FROM wheel_spins WHERE is_jackpot`)).rows[0].d;
+    const feed = (await db.query(`SELECT credited AS amount, EXTRACT(EPOCH FROM NOW() - created_at)::int AS ago_sec FROM wheel_spins WHERE created_at > NOW() - INTERVAL '24 hours' AND credited >= 2 ORDER BY id DESC LIMIT 8`)).rows;
+
+    const spinsLeft = Math.max(0, W.MAX_SPINS_PER_DAY - t.n);
+    const friendAvail = Math.max(0, f.conf - f.used);
+    return {
+      success: true,
+      is_admin: u.is_admin === true,
+      spins_today: t.n, max_spins_today: W.MAX_SPINS_PER_DAY, spins_left: spinsLeft,
+      free_available: t.daily === 0 && spinsLeft > 0,
+      friend_available: friendAvail,
+      friends_to_next_spin: 1,
+      paid_enabled: W.PAID_ENABLED,
+      can_buy_tries: W.PAID_ENABLED && (u.balance || 0) >= 1,
+      can_buy_bonuses: W.PAID_ENABLED && (u.bonus_balance || 0) >= W.PAID_BONUSES,
+      bonus_balance: u.bonus_balance || 0,
+      total_won_all_time: m.total, monthly_won: m.month, monthly_limit: W.MONTHLY_CAP,
+      streak, next_reset: nr,
+      prizes: prizeList(),
+      today_winners_count: soc.c, today_won_total: soc.s,
+      last_jackpot_days_ago: jp,
+      feed: feed.map((x) => ({ amount: Number(x.amount), ago_sec: Number(x.ago_sec) })),
+    };
+  }
+
+  app.post('/api/wheel/info', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    try { res.json(await wheelInfo(tgUser.id)); }
+    catch (e) { logError('wheel-info', e.message); res.status(500).json({ success: false, error: 'Server error' }); }
+  });
+
+  app.post('/api/wheel/spin', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    const payWith = String(req.body?.pay_with || 'free');
+    try {
+      await ready;
+      const fail = (code, error) => ({ code, body: { success: false, error } });
+      const out = await withTx(async (db) => {
+        const u = await db.query('SELECT is_banned FROM users WHERE tg_id = $1 FOR UPDATE', [tgUser.id]);   // блокировка: параллельные спины встают в очередь
+        if (!u.rows.length) return fail(404, 'Пользователь не найден');
+        if (u.rows[0].is_banned) return fail(403, 'Недоступно');
+        const info = await wheelInfo(tgUser.id, db);
+        if (info.spins_left <= 0) return fail(400, 'На сегодня всё. Завтра — новый бесплатный спин!');
+
+        let spinType;
+        if (payWith === 'free') {
+          if (!info.free_available) return fail(400, 'Бесплатный спин на сегодня уже использован');
+          spinType = 'daily';
+        } else if (payWith === 'friend') {
+          if (!(info.friend_available > 0)) return fail(400, 'Нет спинов за друзей');
+          spinType = 'friend';
+        } else if (payWith === 'tries') {
+          if (!info.can_buy_tries) return fail(400, 'Недоступно');
+          await db.query('UPDATE users SET balance = balance - 1 WHERE tg_id = $1', [tgUser.id]);
+          spinType = 'paid_try';
+        } else if (payWith === 'bonuses') {
+          if (!info.can_buy_bonuses) return fail(400, 'Недостаточно бонусов');
+          const key = `wheel_spin:${tgUser.id}:${crypto.randomUUID()}`;
+          await db.query(`INSERT INTO bonus_transactions (user_id, amount, type, idempotency_key) VALUES ($1,$2,'wheel_spin',$3)`, [tgUser.id, -W.PAID_BONUSES, key]);
+          await db.query('UPDATE users SET bonus_balance = bonus_balance - $1 WHERE tg_id = $2', [W.PAID_BONUSES, tgUser.id]);
+          spinType = 'paid_bonus';
+        } else return fail(400, 'Неизвестный способ оплаты');
+
+        const prize = pickPrize();
+        const almost = prize <= 1 && crypto.randomInt(0, 100) < W.ALMOST_CHANCE;
+        const credited = Math.min(prize, Math.max(0, W.MONTHLY_CAP - info.monthly_won));
+        const ins = await db.query(
+          `INSERT INTO wheel_spins (user_id, spin_type, prize, credited, is_jackpot, is_almost) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+          [tgUser.id, spinType, prize, credited, prize === 50, almost]);
+        if (credited > 0) await addBonus(db, { userId: tgUser.id, amount: credited, type: 'earn_wheel', refId: String(ins.rows[0].id), key: `wheel:${ins.rows[0].id}` });
+        const bal = (await db.query('SELECT balance FROM users WHERE tg_id = $1', [tgUser.id])).rows[0].balance;
+        return { code: 200, body: { success: true, prize, credited, capped: credited < prize, is_jackpot: prize === 50, is_almost: almost, balance: bal } };
+      });
+      const info = out.code === 200 ? await wheelInfo(tgUser.id).catch(() => null) : null;
+      res.status(out.code).json({ ...out.body, ...(info ? { info } : {}) });
+    } catch (e) { logError('wheel-spin', e.message); res.status(500).json({ success: false, error: 'Server error' }); }
+  });
+
+  app.post('/api/wheel/history', async (req, res) => {
+    const tgUser = authed(req, res); if (!tgUser) return;
+    try {
+      await ready;
+      const r = await pool.query(`SELECT id, created_at, spin_type, credited FROM wheel_spins WHERE user_id = $1 ORDER BY id DESC LIMIT 20`, [tgUser.id]);
+      res.json({ success: true, items: r.rows });
+    } catch (e) { logError('wheel-history', e.message); res.status(500).json({ success: false, error: 'Server error' }); }
+  });
+
+  // ----- админ: тест колеса (только users.is_admin) -----
+  async function wheelAdmin(req, res) {
+    const tgUser = authed(req, res); if (!tgUser) return null;
+    const a = await pool.query('SELECT is_admin FROM users WHERE tg_id = $1', [tgUser.id]);
+    if (a.rows[0]?.is_admin !== true) { res.status(403).json({ success: false, error: 'Forbidden' }); return null; }
+    return tgUser;
+  }
+  app.post('/api/admin/wheel/simulate', async (req, res) => {
+    if (!(await wheelAdmin(req, res))) return;
+    const n = Math.max(1, Math.min(10000, Number(req.body?.spins) || 1000));
+    const cnt = new Map(W.PRIZES.map((p) => [p.amount, 0])); let sum = 0;
+    for (let i = 0; i < n; i++) { const p = pickPrize(); cnt.set(p, cnt.get(p) + 1); sum += p; }
+    res.json({
+      success: true, spins: n, avg: +(sum / n).toFixed(3), expected_avg: +W_EV.toFixed(3),
+      distribution: W.PRIZES.map((p) => ({ amount: p.amount, count: cnt.get(p.amount), fact_pct: +(cnt.get(p.amount) / n * 100).toFixed(2), expected_pct: +(p.w / 100).toFixed(2) })),
+    });
+  });
+  app.post('/api/admin/wheel/reset-limits', async (req, res) => {
+    const tg = await wheelAdmin(req, res); if (!tg) return;
+    try {
+      await pool.query(`UPDATE wheel_spins SET created_at = created_at - INTERVAL '1 day' WHERE user_id = $1 AND created_at >= ${DAY0}`, [tg.id]);
+      res.json({ success: true });
+    } catch (e) { res.status(500).json({ success: false, error: 'Server error' }); }
+  });
+  app.post('/api/admin/wheel/force-spin', async (req, res) => {
+    if (!(await wheelAdmin(req, res))) return;
+    const prize = Number(req.body?.prize);
+    if (!W.PRIZES.some((p) => p.amount === prize)) return res.status(400).json({ success: false, error: 'Нет такого приза' });
+    res.json({ success: true, test: true, prize, credited: 0, is_jackpot: prize === 50, is_almost: prize <= 1 && crypto.randomInt(0, 100) < W.ALMOST_CHANCE });
+  });
+
   // ---------- ОТЧЁТ ДЛЯ АДМИНА (команда /refaudit в боте) ----------
   async function auditText() {
     await ready;
@@ -668,7 +848,7 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     const tot = (await pool.query(`SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status='confirmed')::int AS ok, COUNT(*) FILTER (WHERE status='pending')::int AS pend FROM referrals`)).rows[0];
     const iss = (await pool.query(
       `SELECT COALESCE(SUM(amount) FILTER (WHERE created_at > NOW() - INTERVAL '7 days'),0)::int AS w, COALESCE(SUM(amount),0)::int AS t
-       FROM bonus_transactions WHERE amount > 0 AND type IN ('earn_friend','earn_purchase','friend_bonus')`)).rows[0];
+       FROM bonus_transactions WHERE amount > 0 AND type IN ('earn_friend','earn_purchase','friend_bonus','earn_wheel')`)).rows[0];
     const red = (await pool.query(
       `SELECT COALESCE(SUM(-amount) FILTER (WHERE type='withdraw'),0)::int AS wb,
               COALESCE(SUM(-amount) FILTER (WHERE type='convert'),0)::int AS cb,
@@ -698,10 +878,12 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     const costRub = Math.round((triesOut + tot.total * C.FIRST_FREE_TRIES + rev.tr) * C.COST_PER_TRY_RUB + outstanding * BONUS_RUB);
     const profit = revRub - costRub;
 
+    const wh = (await pool.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(credited),0)::int AS t, COALESCE(SUM(credited) FILTER (WHERE created_at > NOW() - INTERVAL '7 days'),0)::int AS w FROM wheel_spins`)).rows[0];
     let m = `👥 <b>Рефералы</b>\n\nВсего приглашений: <b>${tot.total}</b> (засчитано ${tot.ok}, ждут ${tot.pend})\n\n`;
     m += `💎 <b>Бонусы</b>\nВыдано: за 7 дней <b>${iss.w}</b>, всего <b>${iss.t}</b> ≈ ${Math.round(iss.t * BONUS_RUB)} ₽ (по ${BONUS_RUB} ₽/бонус)\n`;
     m += `Выведено: <b>${red.wb + red.cb}</b> бонусов → <b>${triesOut}</b> ${triesWord(triesOut)} ≈ ${triesOut * C.COST_PER_TRY_RUB} ₽ (по ${C.COST_PER_TRY_RUB} ₽/примерка)\n`;
     m += `Сгорело: ${red.eb} · Лежит на счетах: ${outstanding} ≈ ${Math.round(outstanding * BONUS_RUB)} ₽\n\n`;
+    m += `🎡 <b>Колесо</b>: спинов ${wh.n}, выдано бонусов всего ${wh.t} ≈ ${Math.round(wh.t * BONUS_RUB)} ₽ (за 7 дней: ${wh.w})\n\n`;
     m += `💰 <b>Окупаемость</b>\nПриглашённые купили: <b>${rev.buyers}</b> чел. на <b>${rev.s}⭐</b> ≈ ${revRub} ₽\n`;
     m += `Расходы (выведенные примерки + бонусы на счетах + их бесплатные + купленные ими): ≈ ${costRub} ₽\n`;
     m += `Итог: <b>${profit >= 0 ? '+' : ''}${profit} ₽</b> ${profit >= 0 ? '✅' : '❌ — уменьши награды'}\n\n`;
