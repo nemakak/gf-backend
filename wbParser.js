@@ -8,6 +8,7 @@ const CLOUDFLARE_PROXY = 'https://gf-images.maxgamingbrawlstars.workers.dev';
 
 // ============================================================
 // ЗАПРОСЫ ПО КАТЕГОРИЯМ
+// (запрос «женские боди» убран: боди целиком отсекаются фильтром productFilter.js — запрос был пустой тратой времени)
 // ============================================================
 const QUERIES_BY_CAT = {
   winter: [
@@ -22,7 +23,6 @@ const QUERIES_BY_CAT = {
     'женские теплые куртки',
     'женские пуховики оверсайз',
   ],
-  // ... остальные категории (top, bottom, outerwear, suit, dress) не трогай, они остаются как были
   top: [
     'женские свитеры',
     'женские топы',
@@ -33,7 +33,6 @@ const QUERIES_BY_CAT = {
     'женские рубашки',
     'женские лонгсливы',
     'женские свитшоты',
-    'женские боди',
   ],
   bottom: [
     'женские джинсы',
@@ -66,7 +65,7 @@ const QUERIES_BY_CAT = {
   ],
 };
 
-// Фильтры (бельё, мужское, обувь и т.д.) теперь в productFilter.js
+// Фильтры (бельё, мужское, обувь и т.д.) — в productFilter.js
 
 // ============================================================
 // ХЕЛПЕРЫ
@@ -101,13 +100,10 @@ function shortenName(name) {
   return (lastSpace > 100 ? cut.slice(0, lastSpace) : cut) + '…';
 }
 
-function categorize(name = '', hintCat = 'top') {
+export function categorize(name = '', hintCat = 'top') {
   const n = name.toLowerCase();
-  
-  // Заменили autumn на winter и добавили зимние слова
   if (/(зим|пуховик|шуба|дубленка|парка|снегоступ)/.test(n)) return 'winter';
-  
-  if (/(пальто|тренч|пуховик|шуба|плащ|ветровка|бомбер|дубленка|кожанк|куртк|жилет)/.test(n)) return 'outerwear';
+  if (/(пальто|тренч|плащ|ветровка|бомбер|кожанк|куртк|жилет)/.test(n)) return 'outerwear';
   if (/(костюм|комплект)/.test(n)) return 'suit';
   if (/(платье|сарафан|юбка)/.test(n)) return 'dress';
   if (/(блузка|рубашк|топ|майка|футболка|боди|корсет|водолазк|поло|лонгслив|кроп|бандо|худи|свитер|кардиган|джемпер|кофт)/.test(n)) return 'top';
@@ -115,15 +111,15 @@ function categorize(name = '', hintCat = 'top') {
   return hintCat;
 }
 
+const UAS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+];
 function headers() {
-  const uas = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0',
-    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-  ];
   return {
-    'User-Agent': uas[Math.floor(Math.random() * uas.length)],
+    'User-Agent': UAS[Math.floor(Math.random() * UAS.length)],
     'Accept': 'application/json, text/plain, */*',
     'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
     'Origin': 'https://www.wildberries.ru',
@@ -152,6 +148,18 @@ async function tryFetch(url) {
   } catch { return null; }
 }
 
+// Какой из адресов WB сейчас живой — запоминаем, чтобы следующие запросы шли сразу к нему,
+// а не перебирали шесть адресов (и прокси) на каждый из ~40 поисков.
+const ENDPOINTS = [
+  'https://search.wb.ru/exactmatch/ru/common/v13/search',
+  'https://search.wb.ru/exactmatch/ru/common/v9/search',
+  'https://u-search.wb.ru/exactmatch/ru/common/v13/search',
+  'https://u-search.wb.ru/exactmatch/ru/common/v9/search',
+  'https://search.wb.ru/exactmatch/ru/common/v5/search',
+  'https://search.wb.ru/exactmatch/ru/common/v4/search',
+];
+let goodEndpoint = null;
+
 async function fetchSearch(query) {
   const params = new URLSearchParams({
     appType: '1', curr: 'rub', dest: '-1257786',
@@ -159,21 +167,33 @@ async function fetchSearch(query) {
     suppressSpellcheck: 'false',
   });
 
-  const endpoints = [
-    'https://search.wb.ru/exactmatch/ru/common/v13/search',
-    'https://search.wb.ru/exactmatch/ru/common/v9/search',
-    'https://u-search.wb.ru/exactmatch/ru/common/v13/search',
-    'https://u-search.wb.ru/exactmatch/ru/common/v9/search',
-    'https://search.wb.ru/exactmatch/ru/common/v5/search',
-    'https://search.wb.ru/exactmatch/ru/common/v4/search',
-  ];
-
-  for (const base of endpoints) {
+  const order = goodEndpoint ? [goodEndpoint, ...ENDPOINTS.filter((e) => e !== goodEndpoint)] : ENDPOINTS;
+  for (const base of order) {
     const data = await tryFetch(`${base}?${params}`);
     const products = data?.data?.products || data?.products || [];
-    if (products.length) return products;
+    if (products.length) { goodEndpoint = base; return products; }
   }
+  goodEndpoint = null;
   throw new Error('Все endpoints WB вернули пустоту (403 или отключены)');
+}
+
+// ============================================================
+// ПАКЕТНАЯ ЗАПИСЬ: один запрос в базу на весь поиск (было — по запросу на каждый товар)
+// ============================================================
+export async function upsertProducts(db, rows) {
+  if (!rows.length) return { added: 0, updated: 0 };
+  const col = (k) => rows.map((r) => r[k]);
+  const res = await db.query(
+    `INSERT INTO products (wb_id, name, price, category, image_url, fallback_url, is_active, source, description, source_url, updated_at, created_at)
+     SELECT t.wb_id, t.name, t.price, t.category, t.image_url, t.fallback_url, TRUE, 'auto', t.name, t.source_url, NOW(), NOW()
+     FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+          AS t(wb_id, name, price, category, image_url, fallback_url, source_url)
+     ON CONFLICT (wb_id) DO UPDATE SET name=EXCLUDED.name, price=EXCLUDED.price, category=EXCLUDED.category,
+       image_url=EXCLUDED.image_url, fallback_url=EXCLUDED.fallback_url, source_url=EXCLUDED.source_url, updated_at=NOW()
+     RETURNING (xmax = 0) AS inserted`,
+    [col('wb_id'), col('name'), col('price'), col('category'), col('image_url'), col('fallback_url'), col('source_url')]);
+  const added = res.rows.filter((r) => r.inserted).length;
+  return { added, updated: res.rows.length - added };
 }
 
 // ============================================================
@@ -184,16 +204,14 @@ export async function refreshCatalog(categoryFilter = 'all') {
   console.log(`[wb] старт (category=${categoryFilter})…`);
 
   let catsToParse = Object.keys(QUERIES_BY_CAT);
-  if (categoryFilter && categoryFilter !== 'all') {
-    catsToParse = [categoryFilter];
-  }
+  if (categoryFilter && categoryFilter !== 'all') catsToParse = [categoryFilter];
 
   let totalAdded = 0, totalUpdated = 0, totalSkipped = 0, successQueries = 0, totalQueries = 0;
   const errors = [];
+  const seen = new Set();            // один товар часто попадается в нескольких запросах — пишем его один раз за прогон
 
   for (const cat of catsToParse) {
-    const queries = QUERIES_BY_CAT[cat] || [];
-    for (const q of queries) {
+    for (const q of QUERIES_BY_CAT[cat] || []) {
       totalQueries++;
       let items = [];
       try {
@@ -204,35 +222,32 @@ export async function refreshCatalog(categoryFilter = 'all') {
         continue;
       }
 
+      const rows = [];
       for (const p of items.slice(0, TOP_N)) {
         const id = Number(p.id);
-        if (!id) continue;
+        if (!id || seen.has(id)) continue;
         const name = p.name || 'Товар';
-
-        // Фильтр: бельё, мужское, обувь, косметика, детское и т.д.
-        if (isBlockedProduct(name)) { totalSkipped++; continue; }
-
-        try {
-          const price = formatPrice(p.salePriceU ?? p.priceU);
-          const finalCat = categorize(name, cat);
-          const img = imageUrl(id);
-          const fb = fallbackUrl(id);
-          const shortName = shortenName(name);
-          const srcUrl = `https://www.wildberries.ru/catalog/${id}/detail.aspx`;
-
-          // один запрос вместо трёх: добавить или обновить
-          const up = await pool.query(
-            `INSERT INTO products (wb_id, name, price, category, image_url, fallback_url, is_active, source, description, source_url, updated_at, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,TRUE,'auto',$7,$8,NOW(),NOW())
-             ON CONFLICT (wb_id) DO UPDATE SET name=EXCLUDED.name, price=EXCLUDED.price, category=EXCLUDED.category,
-               image_url=EXCLUDED.image_url, fallback_url=EXCLUDED.fallback_url, source_url=EXCLUDED.source_url, updated_at=NOW()
-             RETURNING (xmax = 0) AS inserted`,
-            [id, shortName, price, finalCat, img, fb, shortName, srcUrl]
-          );
-          if (up.rows[0]?.inserted) totalAdded++; else totalUpdated++;
-        } catch { totalSkipped++; }
+        if (isBlockedProduct(name)) { totalSkipped++; continue; }   // бельё, мужское, обувь, косметика, детское…
+        seen.add(id);
+        rows.push({
+          wb_id: id,
+          name: shortenName(name),
+          price: formatPrice(p.salePriceU ?? p.priceU),
+          category: categorize(name, cat),
+          image_url: imageUrl(id),
+          fallback_url: fallbackUrl(id),
+          source_url: `https://www.wildberries.ru/catalog/${id}/detail.aspx`,
+        });
       }
-      await new Promise(r => setTimeout(r, 400));
+
+      try {
+        const r = await upsertProducts(pool, rows);
+        totalAdded += r.added; totalUpdated += r.updated;
+      } catch (e) {
+        totalSkipped += rows.length;
+        errors.push(`"${q}" (запись в базу): ${e.message}`);
+      }
+      await new Promise((r) => setTimeout(r, 400));
     }
   }
 
@@ -245,6 +260,5 @@ export async function refreshCatalog(categoryFilter = 'all') {
       errors,
     };
   }
-
   return { added: totalAdded, updated: totalUpdated, failed: totalSkipped, success: true, errors };
 }
