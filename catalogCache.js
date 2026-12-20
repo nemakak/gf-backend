@@ -11,6 +11,8 @@
 // Ответы приходят в том же формате, что и раньше — фронт ничего не заметит.
 // ============================================================
 
+import { isUnderwear } from './productFilter.js';
+
 const TTL_MS = 60_000; // как часто обновлять каталог из базы
 
 function h32(str) {
@@ -52,11 +54,12 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
        WHERE is_active = TRUE AND category != 'accessory'`
     );
     const byCat = new Map();
-    for (const p of r.rows) {
+    const rows = r.rows.filter((p) => !isUnderwear(p.name)); // бельё никогда не показываем
+    for (const p of rows) {
       if (!byCat.has(p.category)) byCat.set(p.category, []);
       byCat.get(p.category).push(p);
     }
-    cache = { at: Date.now(), items: r.rows, byCat };
+    cache = { at: Date.now(), items: rows, byCat };
   }
 
   // Первый раз ждём базу, потом отдаём из памяти, а обновляем втихую в фоне
