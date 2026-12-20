@@ -99,7 +99,7 @@ export function initReferrals({ app, pool, verifyTelegramInitData, sendMessage, 
     await ready;
     const pre = await pool.query('SELECT referrer_id FROM referrals WHERE invited_id = $1', [tgId]);
     if (pre.rows.length) return validInviter(Number(pre.rows[0].referrer_id), tgId); // пришёл через /start ref_
-    if (typeof refCode === 'string' && refCode.startsWith('ref_')) return validInviter(Number(refCode.slice(4)), tgId);
+    if (typeof refCode === 'string' && refCode.startsWith('ref_')) return validInviter(Number(refCode.slice(4).split('_')[0]), tgId); // ref_123 или ref_123_p456_ssh
     return null;
   }
 
