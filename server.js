@@ -8,6 +8,7 @@ import { fal } from '@fal-ai/client';
 import { pool } from './db.js';
 import { refreshCatalog } from './wbParser.js';
 import { initReferrals } from './referral.js';
+import { registerCatalogRoutes } from './catalogCache.js';
 
 const app = express();
 app.use(cors({ origin: (o, cb) => cb(null, true), credentials: true }));
@@ -182,15 +183,25 @@ const answerCallback = (id, text = '') => tgApi('answerCallbackQuery', { callbac
 
 // 👥 Реферальная система (referral.js): таблицы, эндпоинты /api/referral/*, начисления
 const referrals = initReferrals({ app, pool, verifyTelegramInitData, sendMessage, logError, giveAchievement, FRONT_URL, BOT_NAME });
+registerCatalogRoutes({ app, pool, verifyTelegramInitData });
 
 async function isAdmin(tgId) {
   try { const r = await pool.query('SELECT is_admin FROM users WHERE tg_id = $1', [tgId]); return r.rows[0]?.is_admin === true; } catch { return false; }
 }
+const settingsCache = new Map();
 async function getSetting(key, def = null) {
-  try { const r = await pool.query('SELECT value FROM app_settings WHERE key = $1', [key]); return r.rows[0]?.value ?? def; } catch { return def; }
+  const hit = settingsCache.get(key);
+  if (hit && Date.now() - hit.at < 15000) return hit.v ?? def;
+  try {
+    const r = await pool.query('SELECT value FROM app_settings WHERE key = $1', [key]);
+    const v = r.rows[0]?.value ?? null;
+    settingsCache.set(key, { v, at: Date.now() });
+    return v ?? def;
+  } catch { return def; }
 }
 async function setSetting(key, value) {
   await pool.query(`INSERT INTO app_settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [key, String(value)]);
+  settingsCache.delete(key);
 }
 async function isMaintenanceMode() { return (await getSetting('maintenance', 'false')) === 'true'; }
 async function isStreakEnabled() { return (await getSetting('streak_enabled', 'true')) === 'true'; }
