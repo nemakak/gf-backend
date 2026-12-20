@@ -98,6 +98,43 @@ export function registerCatalogRoutes({ app, pool, verifyTelegramInitData }) {
   }
   getCache().catch(() => {}); // прогреваем сразу при старте сервера
 
+  // ---------- админ: переименовать товар / очистить раздел (кнопки в админке приложения) ----------
+  async function adminOnly(req, res) {
+    const tgUser = verifyTelegramInitData(req.body?.initData || '');
+    if (!tgUser) { res.status(401).json({ error: 'Unauthorized' }); return null; }
+    const a = await pool.query('SELECT is_admin FROM users WHERE tg_id = $1', [tgUser.id]);
+    if (a.rows[0]?.is_admin !== true) { res.status(403).json({ error: 'Forbidden' }); return null; }
+    return tgUser;
+  }
+  app.post('/api/admin/products/rename', async (req, res) => {
+    try {
+      if (!(await adminOnly(req, res))) return;
+      const id = Number(req.body?.productId);
+      const name = String(req.body?.newName || '').trim().slice(0, 150);
+      if (!Number.isSafeInteger(id) || name.length < 2) return res.status(400).json({ error: 'Неверное название' });
+      const r = await pool.query('UPDATE products SET name = $1, updated_at = NOW() WHERE id = $2 RETURNING name', [name, id]);
+      if (!r.rowCount) return res.status(404).json({ error: 'Товар не найден' });
+      cache.at = 0;                                   // каталог в памяти обновится при ближайшем запросе
+      res.json({ success: true, name: r.rows[0].name });
+    } catch (e) { console.error('[admin-rename]', e.message); res.status(500).json({ error: 'Server error' }); }
+  });
+  app.post('/api/admin/products/clear-category', async (req, res) => {
+    try {
+      if (!(await adminOnly(req, res))) return;
+      const category = String(req.body?.category || '');
+      if (!category || category === 'all') return res.status(400).json({ error: 'Выбери раздел' });
+      let affected = 0;
+      if (req.body?.mode === 'delete') {
+        try { affected = (await pool.query('DELETE FROM products WHERE category = $1', [category])).rowCount; }
+        catch { affected = (await pool.query('UPDATE products SET is_active = FALSE WHERE category = $1 AND is_active = TRUE', [category])).rowCount; } // если товары где-то используются — просто скрываем
+      } else {
+        affected = (await pool.query('UPDATE products SET is_active = FALSE WHERE category = $1 AND is_active = TRUE', [category])).rowCount;
+      }
+      cache.at = 0;
+      res.json({ success: true, affected });
+    } catch (e) { console.error('[admin-clear]', e.message); res.status(500).json({ error: 'Server error' }); }
+  });
+
   // ---------- /api/catalog ----------
   app.get('/api/catalog', async (req, res) => {
     try {
