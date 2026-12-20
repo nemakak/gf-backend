@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fetch from 'node-fetch';
 import { pool } from './db.js';
+import { isBlockedProduct } from './productFilter.js';
 
 const TOP_N = 30;
 const CLOUDFLARE_PROXY = 'https://gf-images.maxgamingbrawlstars.workers.dev';
@@ -65,13 +66,7 @@ const QUERIES_BY_CAT = {
   ],
 };
 
-// ============================================================
-// ФИЛЬТРЫ
-// ============================================================
-const MALE_WORDS = /\b(мужск|мужчин|для мужчин|male|boy|men)\b/i;
-
-// Расширенный BLOCK — исключаем обувь, бельё, косметику, детское и т.д.
-const BLOCK = /(ботинк|сапог|туфл|кроссовк|балетк|шлепан|тапочк|сандал|босоножк|лофер|мокасин|кеды|слипоны|халат|ночнушк|пижам|пеньюар|термобелье|термошорт|термоштаны|панталон|гольфы|пояс|ремень|ремн|кошел|рюкзак|клатч|косметик|парфюм|крем|маск|сыворотк|помад|тушь|пудр|игрушк|подушк|полотенц|постель|детск|школьн|беременн|больших размеров|для полных|пляжн|купальник|плавки|бель[её]|бельев|трус|трусик|бюст|бра\b|лифчик|чашк|носк|колготк|чулк|комплект\s*белья|нижнее\s*белье|боди[а]?рт|стринг|танга|слип\b|боксер|семейн|пижамк|боди)/i;
+// Фильтры (бельё, мужское, обувь и т.д.) теперь в productFilter.js
 
 // ============================================================
 // ХЕЛПЕРЫ
@@ -142,7 +137,7 @@ function headers() {
 // ============================================================
 async function tryFetch(url) {
   try {
-    const r = await fetch(url, { headers: headers(), timeout: 12000 });
+    const r = await fetch(url, { headers: headers(), signal: AbortSignal.timeout(12000) });
     if (r.ok) {
       const text = await r.text();
       try { return JSON.parse(text); } catch { return null; }
@@ -150,7 +145,7 @@ async function tryFetch(url) {
   } catch {}
   try {
     const proxied = `${CLOUDFLARE_PROXY}/?url=${encodeURIComponent(url)}`;
-    const r = await fetch(proxied, { headers: headers(), timeout: 15000 });
+    const r = await fetch(proxied, { headers: headers(), signal: AbortSignal.timeout(15000) });
     if (!r.ok) return null;
     const text = await r.text();
     try { return JSON.parse(text); } catch { return null; }
@@ -214,37 +209,28 @@ export async function refreshCatalog(categoryFilter = 'all') {
         if (!id) continue;
         const name = p.name || 'Товар';
 
-        // Фильтр 1: мужское
-        if (MALE_WORDS.test(name)) { totalSkipped++; continue; }
-        // Фильтр 2: бельё, обувь, косметика, детское и т.д.
-        if (BLOCK.test(name)) { totalSkipped++; continue; }
+        // Фильтр: бельё, мужское, обувь, косметика, детское и т.д.
+        if (isBlockedProduct(name)) { totalSkipped++; continue; }
 
         try {
           const price = formatPrice(p.salePriceU ?? p.priceU);
-          const finalCat = cat === 'autumn' ? 'autumn' : categorize(name, cat);
+          const finalCat = categorize(name, cat);
           const img = imageUrl(id);
           const fb = fallbackUrl(id);
           const shortName = shortenName(name);
           const srcUrl = `https://www.wildberries.ru/catalog/${id}/detail.aspx`;
 
-          const existing = await pool.query('SELECT id FROM products WHERE wb_id = $1', [id]);
-          if (existing.rows.length) {
-            await pool.query(
-              `UPDATE products SET name=$1, price=$2, category=$3, image_url=$4, fallback_url=$5, source_url=$6, updated_at=NOW() WHERE wb_id=$7`,
-              [shortName, price, finalCat, img, fb, srcUrl, id]
-            );
-            totalUpdated++;
-          } else {
-            await pool.query(
-              `INSERT INTO products (wb_id, name, price, category, image_url, fallback_url, is_active, source, description, source_url, updated_at, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,TRUE,'auto',$7,$8,NOW(),NOW())
-               ON CONFLICT (wb_id) DO NOTHING`,
-              [id, shortName, price, finalCat, img, fb, shortName, srcUrl]
-            );
-            totalAdded++;
-          }
+          // один запрос вместо трёх: добавить или обновить
+          const up = await pool.query(
+            `INSERT INTO products (wb_id, name, price, category, image_url, fallback_url, is_active, source, description, source_url, updated_at, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,TRUE,'auto',$7,$8,NOW(),NOW())
+             ON CONFLICT (wb_id) DO UPDATE SET name=EXCLUDED.name, price=EXCLUDED.price, category=EXCLUDED.category,
+               image_url=EXCLUDED.image_url, fallback_url=EXCLUDED.fallback_url, source_url=EXCLUDED.source_url, updated_at=NOW()
+             RETURNING (xmax = 0) AS inserted`,
+            [id, shortName, price, finalCat, img, fb, shortName, srcUrl]
+          );
+          if (up.rows[0]?.inserted) totalAdded++; else totalUpdated++;
         } catch { totalSkipped++; }
-        await new Promise(r => setTimeout(r, 50));
       }
       await new Promise(r => setTimeout(r, 400));
     }
