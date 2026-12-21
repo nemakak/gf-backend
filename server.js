@@ -9,6 +9,7 @@ import { fal } from '@fal-ai/client';
 import { pool } from './db.js';
 import { refreshCatalog } from './wbParser.js';
 import { initReferrals } from './referral.js';
+import { initWheel } from './wheel.js';
 import { registerCatalogRoutes } from './catalogCache.js';
 import { isUnderwear, deactivateBlockedProducts } from './productFilter.js';
 
@@ -206,6 +207,8 @@ const answerCallback = (id, text = '') => tgApi('answerCallbackQuery', { callbac
 
 // 👥 Реферальная система (referral.js): таблицы, эндпоинты /api/referral/*, начисления
 const referrals = initReferrals({ app, pool, verifyTelegramInitData, sendMessage, logError, giveAchievement, FRONT_URL, BOT_NAME });
+// 🎡 Колесо бонусов (wheel.js): использует ядро рефералки (ledger, транзакции, холд)
+initWheel({ app, pool, logError, core: referrals.core });
 registerCatalogRoutes({ app, pool, verifyTelegramInitData });
 
 async function isAdmin(tgId) {
@@ -342,7 +345,7 @@ app.post('/api/auth', async (req, res) => {
       const srcM = rc.startsWith('gift_') ? null : rc.match(/(?:^|_)s([a-z]{2,8})(?:_|$)/);
       if (srcM) { await pool.query('UPDATE users SET src = $1 WHERE tg_id = $2', [srcM[1], tgId]).catch(() => {}); user.src = srcM[1]; }
       // приглашение в статусе «ожидает» — засчитается после первой примерки
-      if (inviterId) await referrals.register(inviterId, tgId, 'app').catch((e) => logError('referral-register', e.message));
+      if (inviterId) await referrals.register(inviterId, tgId, 'app', req.ip).catch((e) => logError('referral-register', e.message));
       referrals.notifyFirstVisit(tgId, initialBalance);
     } else {
       user = existing.rows[0];
@@ -1940,9 +1943,15 @@ app.post('/api/webhook/telegram', async (req, res) => {
     if (await handleProductAction(update.message).catch(() => false)) return res.sendStatus(200);
     if (await handlePromoCustom(update.message).catch(() => false)) return res.sendStatus(200);
     if ((text === '/src' || text.startsWith('/link')) && await isAdmin(update.message.from.id)) { await handleGrowthCommands(update.message, text).catch((e) => sendMessage(update.message.chat.id, '❌ ' + e.message)); return res.sendStatus(200); }
+    if (text.startsWith('/refunflag') && await isAdmin(update.message.from.id)) { const id = Number(text.split(/\s+/)[1]); const n = Number.isSafeInteger(id) ? await referrals.unflag({ invitedId: id }) : 0; await sendMessage(update.message.chat.id, n ? `✅ Флаг снят с ${id}` : 'Не найдено. Формат: /refunflag ID_приглашённого'); return res.sendStatus(200); }
     if (text === '/refaudit' && await isAdmin(update.message.from.id)) { await sendMessage(update.message.chat.id, await referrals.auditText().catch((e) => '❌ ' + e.message)); return res.sendStatus(200); }
     if (text === '/admin' || text === '/start' || text === '/menu' || text.startsWith('/start ')) { await handleStart(update.message); return res.sendStatus(200); }
     if (text === '/privacy') { await sendMessage(update.message.chat.id, `📄 Политика конфиденциальности\n\nСобираем: Telegram ID, имя, @username, фото (не сохраняются).\nПередаём: только fal.ai.\nУдаление: напиши администратору.`); return res.sendStatus(200); }
+    return res.sendStatus(200);
+  }
+    if (update.message?.refunded_payment) {
+    // ↩️ возврат платежа (Stars): списываем бонусы, начисленные за него рефералке
+    await referrals.onRefund({ chargeId: update.message.refunded_payment.telegram_payment_charge_id }).catch(() => {});
     return res.sendStatus(200);
   }
     if (update.message?.successful_payment) {
