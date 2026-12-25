@@ -8,11 +8,12 @@ const read=id=>db.get('SELECT value,revision FROM records WHERE id=:id',{':id':i
 export async function get(table,key){
   return JSON.parse((await read(keyOf(table,key)))?.value ?? 'null')
 }
-export async function list(table){
+export async function list(table,activeOnly=false){
+  const filter=activeOnly&&table==='products'?" AND json_extract(value,'$.is_active')=1":""
   const result=[]
   let cursor=''
   for(;;){
-    const page=await db.all('SELECT id,value FROM records WHERE bucket=:b AND id>:i ORDER BY id LIMIT 50',{':b':table,':i':cursor})
+    const page=await db.all('SELECT id,value FROM records WHERE bucket=:b AND id>:i'+filter+' ORDER BY id LIMIT 100',{':b':table,':i':cursor})
     if(!page.length)return result
     for(const row of page){
       cursor=row.id

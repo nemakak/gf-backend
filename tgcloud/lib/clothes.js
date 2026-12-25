@@ -4,7 +4,7 @@ import { startTryon, tryonStatus } from './clothesTryon.js';
 
 const monthAgo = () => Date.now() - 30 * 86400000;
 const limit = (n, fallback, max) => Math.min(max, Math.max(1, Math.floor(Number(n)) || fallback));
-const products = async () => (await list('products')).filter(isVisible);
+const products = async () => (await list('products',true)).filter(isVisible);
 const own = async (table, id) => (await list(table)).filter(p => Number(p.user_id) === id);
 const items = rows => ({ success: true, items: rows });
 const newest = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at);

@@ -1,6 +1,6 @@
 import pg from 'pg'
 import {readFileSync} from 'node:fs'
-import {convert,remote,tables} from './records.mjs'
+import {convert,remote,tables,retained,settings} from './records.mjs'
 import {run} from './cloud.mjs'
 const apply=process.argv[2]==='--import-frozen-snapshot'
 const client=new pg.Client({connectionString:readFileSync(0,'utf8').trim()})
@@ -12,6 +12,7 @@ try{
   const unknown=available.filter(t=>!tables.includes(t))
   console.log('Не входят в перенос',unknown)
   const batches=[]
+  let skipped=0,review=0
   for(const name of tables.filter(t=>available.includes(t))){
     stage=name
     const keys=new Set()
@@ -21,11 +22,12 @@ try{
       const {rows}=await client.query('FETCH 200 FROM cur')
       if(!rows.length)break
       for(const row of rows){
-        if(name==='app_settings'&&!['maintenance','maintenance_text','one_time_message','tries_price','terms','support'].includes(row.key))continue
+        if(name==='app_settings'&&!settings.includes(row.key)){skipped++;continue}
+        if(name==='gifts'&&!row.claimed&&!row.charge_id)review++
         const record=convert(name,row)
         if(keys.has(record.id)||Buffer.byteLength(record.value)>48000)throw Error()
         keys.add(record.id)
-        if(batch.length>=12||Buffer.byteLength(JSON.stringify([...batch,record]))>56000){if(batch.length)batches.push(batch);batch=[]}
+        if(batch.length>=40||Buffer.byteLength(JSON.stringify([...batch,record]))>56000){if(batch.length)batches.push(batch);batch=[]}
         batch.push(record)
       }
     }
@@ -34,9 +36,10 @@ try{
     console.log(name,keys.size)
   }
   await client.query('COMMIT')
+  console.log('Подарков для ручной сверки',review,'Пропущено настроек',skipped)
   if(apply){
     stage='Сверка таблиц'
-    if(unknown.some(t=>t!=='error_log')||!['users','products','payments','subscriptions','bonus_transactions'].every(t=>available.includes(t)))throw Error()
+    if(skipped||unknown.some(t=>!retained.includes(t))||!['users','products','payments','subscriptions','bonus_transactions'].every(t=>available.includes(t)))throw Error()
     stage='Telegram'
     for(const rows of batches)if(await run(remote,{rows})!==rows.length)throw Error()
     console.log('Все отправленные строки сверены')
