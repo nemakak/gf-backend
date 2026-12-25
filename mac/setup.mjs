@@ -15,4 +15,4 @@ try{
       }`,{url,key})
     if(result!=='ok')throw Error()
   }else throw Error()
-}catch{console.error('Остановка. Проверь пустой тестовый проект, адрес и авторизацию Telegram.');process.exitCode=1}
+}catch{console.error('Не удалось выполнить настройку. Проверь авторизацию Telegram и адрес Mini App.');process.exitCode=1}
