@@ -1,0 +1,6 @@
+.tgcloud/
+.env*
+node_modules/
+dist/
+*.dump
+dist.backup.*/
