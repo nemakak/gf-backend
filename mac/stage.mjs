@@ -1,11 +1,30 @@
 import {readFileSync} from 'node:fs'
-import pg from 'pg'
+import https from 'node:https'
+import {neon,neonConfig} from '@neondatabase/serverless'
 import {convert,remote,tables,retained,settings} from './records.mjs'
 import {run} from './cloud.mjs'
 import {getFiles} from './node_modules/@tgcloud/cli/src/api/endpoints.js'
 import {peekToken} from './node_modules/@tgcloud/cli/src/core/credentials.js'
 
-let step='Адрес Neon', client
+// Use a dedicated HTTP/1.1 client for read-only Neon queries. Never redirect.
+neonConfig.fetchFunction=async (target,options)=>{
+  if(String(target)!=='https://api.c-5.eu-central-1.aws.neon.tech/sql'||options.method!=='POST')throw Error('Unexpected endpoint')
+  const headers=new Headers(options.headers)
+  if(headers.get('Neon-Batch-Read-Only')!=='true')throw Error('Expected read-only transaction')
+  headers.set('content-type','application/json')
+  headers.set('content-length',String(Buffer.byteLength(options.body)))
+  return new Promise((resolve,reject)=>{
+    const req=https.request(target,{method:'POST',agent:false,ALPNProtocols:['http/1.1'],headers:Object.fromEntries(headers),signal:AbortSignal.timeout(60000)},res=>{
+      const chunks=[]
+      res.on('data',x=>chunks.push(x))
+      res.on('error',reject)
+      res.on('end',()=>resolve(new Response(Buffer.concat(chunks),{status:res.statusCode})))
+    })
+    req.on('error',reject)
+    req.end(options.body)
+  })
+}
+let step='Адрес Neon'
 try{
   const url=new URL(readFileSync(0,'utf8').trim())
   const host='ep-orange-math-b1k4os4l.c-5.eu-central-1.aws.neon.tech'
@@ -22,16 +41,43 @@ try{
   const before=await run(check)
   if(!Array.isArray(before)||before.some(x=>x.v!==1))throw Error()
   step='Чтение Neon'
-  client=new pg.Client({host,database:'neondb',user:decodeURIComponent(url.username),password:decodeURIComponent(url.password),ssl:{rejectUnauthorized:true},connectionTimeoutMillis:15000})
-  await client.connect()
-  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
-  await client.query("SET LOCAL TIME ZONE 'UTC'")
-  const available=(await client.query("select tablename from pg_tables where schemaname='public'")).rows.map(x=>x.tablename)
+  url.hostname=host
+  url.search=''
+  url.hash=''
+  url.port=''
+  const sql=neon(url.href)
+  const batch=queries=>sql.transaction(queries.map(q=>sql.query(q)),{readOnly:true,isolationLevel:'RepeatableRead'})
+  const manifest="SELECT count(*)::int AS n, md5(string_agg(row_to_json(p)::text,'' ORDER BY id)) AS tag FROM public.products p"
+  const other=tables.filter(t=>t!=='products')
+  const [inventory,signature,...snapshot]=await batch([
+    "select tablename from pg_tables where schemaname='public'",manifest,
+    ...other.map(name=>'SELECT * FROM public."'+name+'"')
+  ])
+  const products=[]
+  let size=150
+  while(products.length<signature[0].n){
+    step='Чтение каталога '+products.length
+    let page
+    try{
+      ;[page]=await batch(['SELECT * FROM public.products ORDER BY id LIMIT '+size+' OFFSET '+products.length])
+    }catch(error){
+      if(size<=20)throw error
+      size=Math.max(20,Math.floor(size/2))
+      continue
+    }
+    if(!page.length)throw Error('Catalog changed')
+    products.push(...page)
+  }
+  step='Сверка каталога'
+  const [end]=await batch([manifest])
+  if(products.length!==signature[0].n||end[0].tag!==signature[0].tag)throw Error('Catalog changed')
+  snapshot.splice(tables.indexOf('products'),0,products)
+  const available=inventory.map(x=>x.tablename)
   if(available.some(t=>!tables.includes(t)&&!retained.includes(t))||tables.some(t=>!available.includes(t)))throw Error()
   const all=new Map(),counts=new Map()
   for(const name of tables){
     step='Проверка '+name
-    const {rows}=await client.query('SELECT * FROM public."'+name+'"')
+    const rows=snapshot[tables.indexOf(name)]
     for(const row of rows){
       if(name==='app_settings'&&!settings.includes(row.key))throw Error()
       const item=convert(name,row)
@@ -40,9 +86,6 @@ try{
       counts.set(item.bucket,(counts.get(item.bucket)||0)+1)
     }
   }
-  await client.query('COMMIT')
-  await client.end()
-  client=null
   if(!counts.get('users')||!counts.get('products'))throw Error()
   console.log('Снимок Neon подготовлен. Записей',all.size)
   const pending=[...all.values()]
@@ -50,7 +93,11 @@ try{
   while(pending.length){
     const batch=pending.splice(0,20)
     step='Telegram, сверено '+sent
-    const result=await run(remote,{rows:batch})
+    let result
+    for(let i=0;i<3;i++){
+      try{result=await run(remote,{rows:batch});break}
+      catch(e){if(i===2)throw e;await new Promise(r=>setTimeout(r,1500))}
+    }
     if(result!==batch.length)throw Error()
     sent+=result
     if(sent%400===0)console.log('Сверено',sent)
@@ -60,7 +107,8 @@ try{
   if(after.length!==counts.size||after.some(x=>x.v!==1||counts.get(x.bucket)!==Number(x.n)))throw Error()
   console.log('Сверено с копией Neon',sent,'Пользователей',counts.get('users'),'Товаров',counts.get('products'),'Платежей',counts.get('payments'))
   console.log('Копия готова. Бот не переключён.')
-}catch{
+}catch(e){
+  console.error('Код',/^[A-Z0-9_]{3,30}$/.test(e.code||e.cause?.code||'')?(e.code||e.cause.code):e.name)
   console.error('Остановка. Этап — '+step+'. Не переключай бота.')
   process.exitCode=1
-}finally{if(client)await client.end().catch(()=>{})}
+}
