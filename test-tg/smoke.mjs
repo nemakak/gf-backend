@@ -51,3 +51,49 @@ for(let i=0;i<sample.length;i+=40)await importer({rows:sample.slice(i,i+40)})
 assert.equal((await list('products',true)).length,446)
 assert.equal((await list('products')).length,2955)
 console.log('OK: 31 source tables, legacy gifts, 2955 mock products, 446 active')
+
+const {api,kv}=await import('sdk')
+kv.get=async()=>null
+const balance=async()=> (await get('users',7)).balance
+const initial=await balance()
+const missing=await req('tryon',{requestId:'test-missing-key',humanImg:'data:image/jpeg;base64,/9j/'+'A'.repeat(48)})
+assert.match(missing.body.error,/временно недоступен/)
+assert.equal(await balance(),initial)
+await put('users',7,{...await get('users',7),is_admin:true})
+assert.equal((await req('admin/users-list')).status,200)
+await put('settings','payments_enabled',{value:'true'})
+await put('subscriptions','monthly',{id:'monthly',name:'Test',price:100,tries:12,duration_days:30,enabled:true})
+let invoice
+api.createInvoiceLink=async data=>{invoice=data;return 'mock'}
+api.answerPreCheckoutQuery=async data=>data.ok
+const {payment,preCheckout}=await import('../tgcloud/lib/commerce.js')
+for(const productType of ['custom_tries','sub_monthly']){
+  assert.equal((await req('create-invoice',{productType,tries:3})).body.invoiceLink,'mock')
+  const q={id:'checkout',from:{id:7},currency:'XTR',invoice_payload:invoice.payload,total_amount:invoice.prices[0].amount}
+  assert.equal(await preCheckout({...q,total_amount:1}),false)
+  assert.equal(await preCheckout(q),true)
+  const pay={...q,telegram_payment_charge_id:'test-'+productType}
+  const event={from:q.from,successful_payment:pay}
+  assert.equal(await payment(event),true)
+  assert.equal(await payment(event),false)
+  if(productType==='sub_monthly')assert.equal((await get('users',7)).sub_tries_left,12)
+  else assert.equal(await balance(),initial+3)
+  const refund={from:q.from,refunded_payment:pay}
+  assert.equal(await payment(refund),true)
+  assert.equal(await payment(refund),false)
+  assert.equal(await balance(),initial)
+  assert.ok(!(await get('users',7)).sub_tries_left)
+}
+console.log('OK: missing AI key, admin access, mock Stars checkout, subscriptions, duplicate events and refunds')
+const edit=(action,body,id)=>req('admin/products/'+action,body,id)
+await put('products',1,{id:1,category:'test',is_active:true})
+assert.equal((await edit('rename',{productId:1,newName:'Denied'},42)).status,403)
+assert.equal((await edit('rename',{productId:1,newName:'  New  '})).body.name,'New')
+assert.equal((await get('products',1)).name,'New')
+assert.equal((await edit('clear-category',{category:'all',mode:'delete'})).status,400)
+for(const mode of ['hide','delete']){
+  assert.equal((await edit('clear-category',{category:'test',mode})).body.affected,1)
+  assert.equal((await get('products',2)).is_active,true)
+  assert.equal((await get('products',1))?.is_active,mode==='hide'?false:undefined)
+}
+console.log('OK: admin product rename and category isolation')

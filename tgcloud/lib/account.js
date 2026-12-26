@@ -76,17 +76,30 @@ export async function admin({path,body:b}){
     return {success:true}
   }
   if(path==='/api/admin/products/list')return {success:true,items:(await list('products')).filter(p=>!b.category||b.category==='all'||p.category===b.category).sort((a,b)=>Number(b.is_pinned)-Number(a.is_pinned)||b.id-a.id).slice(0,500)}
-  if(!['/api/admin/products/action','/api/admin/products/bulk-action','/api/admin/products/clear-hidden'].includes(path))return
+  if(path==='/api/admin/products/rename'){
+    const id=Number(b.productId),name=typeof b.newName==='string'?b.newName.trim().slice(0,150):''
+    if(!Number.isSafeInteger(id)||id<1||name.length<2)return {error:'Неверное название'}
+    return atomic(async tx=>{
+      const p=await tx.get('products',id)
+      if(!p)return {error:'Товар не найден'}
+      await tx.put('products',id,{...p,name,updated_at:new Date().toISOString()})
+      return {success:true,name}
+    })
+  }
+  const category=path==='/api/admin/products/clear-category'
+  if(category&&(typeof b.category!=='string'||!b.category.trim()||b.category==='all'||!['hide','delete'].includes(b.mode)))return {error:'Выбери раздел и действие'}
+  if(!category&&!['/api/admin/products/action','/api/admin/products/bulk-action','/api/admin/products/clear-hidden'].includes(path))return
   const clear=path.endsWith('clear-hidden')
-  const ids=clear?(await list('products')).filter(p=>p.is_active===false).map(p=>p.id):b.ids||[b.productId]
-  const action=clear?'delete':b.action
+  const matches=p=>category?p.category===b.category&&(b.mode==='delete'||p.is_active===true):p.is_active===false
+  const ids=clear||category?(await list('products')).filter(matches).map(p=>p.id):b.ids||[b.productId]
+  const action=category?b.mode:clear?'delete':b.action
   if(!Array.isArray(ids)||!['pin','unpin','hide','unhide','delete'].includes(action))return {error:'Неверная операция'}
   let affected=0
   for(let i=0;i<ids.length;i+=40)affected+=await atomic(async tx=>{
     let n=0
     for(const id of ids.slice(i,i+40)){
       const p=await tx.get('products',id)
-      if(!p||clear&&p.is_active!==false)continue
+      if(!p||(clear||category)&&!matches(p))continue
       if(action==='delete')await tx.del('products',id)
       else{
         if(action.endsWith('pin'))p.is_pinned=action==='pin'
