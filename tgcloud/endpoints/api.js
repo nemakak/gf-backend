@@ -1,3 +1,4 @@
+import {wishes} from '../lib/wishes.js'
 import {get} from '../lib/store.js'
 import {account,admin,auth,setting} from '../lib/account.js'
 import {rewards} from '../lib/rewards.js'
@@ -26,6 +27,7 @@ export default async function endpoint(input,ctx){
     const privileged=path.startsWith('/api/admin/')
     if(privileged&&u.is_admin!==true)return fail(403,'Недостаточно прав')
     const args={path,method,query,body,user}
+    if(path==='/api/wishes')return {status:200,body:await wishes(args)}
     for(const fn of privileged?[admin,commerce]:[account,rewards,commerce,clothes]){
       const data=await fn(args)
       if(data!==undefined)return {status:data?.error?400:200,body:data}

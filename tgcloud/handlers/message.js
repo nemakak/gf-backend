@@ -9,6 +9,7 @@ export default async function handle(message){
   const [cmd,arg]=message.text.trim().split(/\s+/)
   if(cmd==='/start'&&/^ref_\d+$/.test(arg)&&!await get('users',id))await put('starts',id,{code:arg})
   const send=(text,extra={})=>api.sendMessage({chat_id:id,text,...extra})
+  if(cmd==='/start'&&/^tree_[a-f0-9]{24}$/.test(arg)&&await get('trees',arg.slice(5)))return send('Собери пожелания от друзей',{reply_markup:{inline_keyboard:[[{text:'Открыть ёлку желаний',web_app:{url:'https://app8657056616.tgcloud.ai/?tree='+arg.slice(5)}}]]}})
   if(cmd==='/support'||cmd==='/paysupport'){
     const contact=await setting('support')
     if(contact)return send('Поддержка · '+contact)

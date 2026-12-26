@@ -129,3 +129,29 @@ for(const success of [false,true]){
 assert.equal(submitted,2)
 assert.equal((await list('tryon_history')).length,1)
 console.log('OK: try-on debit, failure refund, retry, duplicate poll, history')
+const wish=async (id,body)=> (await req('wishes',body,id)).body
+const {slug}=await wish(7,{action:'create'})
+assert.match(slug,/^[a-f0-9]{24}$/)
+const add={slug,action:'add',shape:1,text:'Счастья!',anonymous:true,seal:true}
+await Promise.all([wish(42,add),wish(42,add)])
+const sealed=await wish(7,{slug})
+assert.equal(sealed.count,1)
+assert.ok(sealed.toys[0].locked&&!sealed.toys[0].text)
+const clock=Date.now
+Date.now=()=>sealed.toys[0].open+1
+const opened=(await wish(7,{slug})).toys[0]
+assert.equal(opened.text,add.text)
+assert.equal(opened.name,null)
+assert.ok(!opened.author)
+assert.equal((await wish(42,{slug,action:'report',n:1})).success,false)
+for(let id=100;id<112;id++){
+  await put('users',id,{tg_id:id})
+  await wish(id,{...add,seal:false})
+}
+assert.equal((await wish(100,{slug})).toys[0].text,undefined)
+assert.equal((await wish(7,{slug,page:1})).toys.length,1)
+assert.equal((await wish(7,{...add,text:'https://test.test'})).success,false)
+await wish(7,{slug,action:'report',n:1})
+assert.equal((await wish(7,{slug})).toys[0].hidden,true)
+Date.now=clock
+console.log('OK: sealed wishes, anonymous authors, deduplication, pagination, reports')
