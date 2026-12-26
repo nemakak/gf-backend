@@ -2,8 +2,12 @@ import {api,db} from 'sdk'
 import {get,atomic} from './store.js'
 
 const fail=error=>({success:false,error})
-function newYear(now){
+function newYear(now,december=false){
   const y=new Date(now+3*3600000).getUTCFullYear()
+  if(december){
+    const christmas=Date.UTC(y,11,25)-3*3600000
+    return christmas>now?christmas:Date.UTC(y+1,11,25)-3*3600000
+  }
   return Date.UTC(y+1,0,1)-3*3600000
 }
 const base='https://app8657056616.tgcloud.ai/'
@@ -16,7 +20,7 @@ export async function wishes({user,body:b,method}){
     await atomic(async tx=>{
       if(await tx.get('mytree',id))return
       if(await tx.get('trees',slug))throw Error('Collision')
-      await tx.put('trees',slug,{owner:id,count:0,open:b.seal===true?newYear(now):0})
+      await tx.put('trees',slug,{owner:id,count:0,open:b.seal===true?newYear(now,b.date==="dec"):0})
       await tx.put('mytree',id,slug)
     })
   }
@@ -30,7 +34,7 @@ export async function wishes({user,body:b,method}){
     if(!mine)return fail('Поделиться может владелец')
     const photo=base+'wish-card.jpg'
     const result=await api.savePreparedInlineMessage({user_id:id,allow_user_chats:true,allow_group_chats:true,allow_channel_chats:true,result:{
-      type:'photo',id:slug,photo_url:photo,thumbnail_url:photo,caption:'Повесь игрушку с пожеланием на мою ёлку в Style Room ✨',
+      type:'photo',id:slug,photo_url:photo,thumbnail_url:photo,caption:'Тебя приглашают на ёлку желаний · Style Room',
       reply_markup:{inline_keyboard:[[{text:'Открыть ёлку',url:link(slug)}]]}
     }})
     return {success:true,prepared:result.id}
@@ -45,7 +49,7 @@ export async function wishes({user,body:b,method}){
       if(old)return old
       const current=await tx.get('trees',slug)
       const n=++current.count
-      const open=current.open>now?current.open:b.seal===true?newYear(now):0
+      const open=current.open>now?current.open:b.seal===true?newYear(now,b.date==="dec"):0
       await tx.put('toys',slug+':'+n,{text,shape:b.shape,author:id,name:b.anonymous===true?null:String(user.first_name||'Друг').slice(0,48),open})
       await tx.put('hung',key,n)
       await tx.put('trees',slug,current)
