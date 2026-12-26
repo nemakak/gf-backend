@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 const sql=new DatabaseSync(':memory:')
 sql.exec('CREATE TABLE records(id TEXT PRIMARY KEY, bucket TEXT NOT NULL,value TEXT NOT NULL,revision INTEGER NOT NULL)')
 globalThis.testDB=Object.fromEntries(['run','get','all'].map(m=>[m,async(s,p={})=>sql.prepare(s)[m](p)]))
-const sdk='export const db=globalThis.testDB,api={},tasks={},kv={},fetch=()=>{throw Error("network disabled")}'
+const sdk='export const db=globalThis.testDB,api={},tasks={},kv={},fetch=(...args)=>globalThis.mockFetch(...args)'
 registerHooks({resolve(name,ctx,next){return name==='sdk'?{shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(sdk)}:next(name,ctx)}})
 const {default:call}=await import('../tgcloud/endpoints/api.js')
 await import('../tgcloud/handlers/message.js')
@@ -97,3 +97,35 @@ for(const mode of ['hide','delete']){
   assert.equal((await get('products',1))?.is_active,mode==='hide'?false:undefined)
 }
 console.log('OK: admin product rename and category isolation')
+
+const {tasks}=await import('sdk')
+const {pollTryon}=await import('../tgcloud/lib/clothesTryon.js')
+const queue=[]
+tasks.enqueue=async (name,args)=>queue.push(args)
+kv.get=async()=> 'mock'
+kv.incr=async()=>1
+await put('products',2,{id:2,is_active:true,name:'Жакет',category:'top',image_url:'https://test.wb.ru/images/1.webp'})
+let submitted=0
+for(const success of [false,true]){
+  const requestId='mock-request-'+Number(success)
+  const before=await balance()
+  globalThis.mockFetch=async(url,opts)=>{
+    if(opts.method==='POST')submitted++
+    const data=opts.method==='POST'?{request_id:requestId}:url.endsWith('/status')?{status:'COMPLETED',error:!success}:{images:[{url:'https://fal.media/mock.webp'}]}
+    return {ok:true,status:200,json:async()=>data}
+  }
+  const start=()=>req('tryon',{requestId,itemId:2,humanImg:'data:image/jpeg;base64,/9j/'+'A'.repeat(48)})
+  assert.equal((await start()).body.pending,true)
+  assert.equal((await start()).body.pending,true)
+  assert.equal(await balance(),before-1)
+  const job=queue.find(j=>j.request===requestId)
+  assert.ok(job)
+  await Promise.all([pollTryon(job),pollTryon(job)])
+  const result=(await req('tryon-status',{jobId:requestId})).body
+  assert.equal(result.success,success)
+  assert.equal(await balance(),before-Number(success))
+  assert.equal((await start()).body.success,success)
+}
+assert.equal(submitted,2)
+assert.equal((await list('tryon_history')).length,1)
+console.log('OK: try-on debit, failure refund, retry, duplicate poll, history')
