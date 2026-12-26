@@ -1,3 +1,4 @@
+import {game,santa} from './holiday.js'
 import {api,db} from 'sdk'
 import {get,atomic} from './store.js'
 
@@ -15,6 +16,13 @@ const link=slug=>'https://t.me/GFstyleroom_bot?start=tree_'+slug
 export async function wishes({user,body:b,method}){
   if(method!=='POST')return fail('Неверный запрос')
   const id=user.id,now=Date.now()
+  if(b.action==='santa'||b.action==='santaReact')return santa(id,b)
+  if(b.action==='santaJoin'||b.action==='add'){
+    const text=typeof b.text==='string'?b.text.trim().replace(/\s+/g,' '):''
+    if(!text||text.length>500||/https?:|www\.|t\.me\/|@|\d(?:[ -]*\d){6}|[\u0000-\u001f\u202a-\u202e]|(?:хуй|бляд|пизд|убью)/iu.test(text))return fail('Оставь короткое пожелание без ссылок, контактов и грубостей')
+    if(b.action==='santaJoin')return santa(id,b,text)
+    b={...b,text}
+  }
   if(b.action==='create'){
     const {slug}=await db.get('SELECT lower(hex(randomblob(12))) AS slug')
     await atomic(async tx=>{
@@ -30,6 +38,7 @@ export async function wishes({user,body:b,method}){
   const tree=await get('trees',slug)
   if(!tree)return fail('Ёлка не найдена')
   const mine=tree.owner===id
+  if(['like','claim','game'].includes(b.action))return game(id,slug,b.action)
   if(b.action==='share'){
     if(!mine)return fail('Поделиться может владелец')
     const photo=base+'wish-card.jpg'
@@ -40,8 +49,7 @@ export async function wishes({user,body:b,method}){
     return {success:true,prepared:result.id}
   }
   if(b.action==='add'){
-    const text=typeof b.text==='string'?b.text.trim().replace(/\s+/g,' '):''
-    if(!text||text.length>220||/https?:|www\.|t\.me\/|@|\d(?:[ -]*\d){6}|[\u0000-\u001f\u202a-\u202e]|(?:хуй|бляд|пизд|убью)/iu.test(text))return fail('Оставь короткое пожелание без ссылок, контактов и грубостей')
+    const text=b.text
     if(!Number.isInteger(b.shape)||b.shape<0||b.shape>5)return fail('Выбери игрушку')
     const n=await atomic(async tx=>{
       const key=slug+':'+id

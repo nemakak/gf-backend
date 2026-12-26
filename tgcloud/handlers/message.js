@@ -1,3 +1,4 @@
+import {treePhoto} from '../lib/holiday.js'
 import {api} from 'sdk'
 import {payment} from '../lib/commerce.js'
 import {get,put,list} from '../lib/store.js'
@@ -5,7 +6,11 @@ import {setting} from '../lib/account.js'
 export default async function handle(message){
   if(message.successful_payment||message.refunded_payment)return payment(message)
   const id=message.from?.id
-  if(!id||message.chat?.type!=='private'||!message.text)return
+  if(!id||message.chat?.type!=='private')return
+  if(message.photo?.length&&/^#(?:ё|е)лка$/iu.test(message.caption?.trim()||'')){
+    return api.sendMessage({chat_id:id,text:await treePhoto(message)})
+  }
+  if(!message.text)return
   const [cmd,arg]=message.text.trim().split(/\s+/)
   if(cmd==='/start'&&/^ref_\d+$/.test(arg)&&!await get('users',id))await put('starts',id,{code:arg})
   const send=(text,extra={})=>api.sendMessage({chat_id:id,text,...extra})

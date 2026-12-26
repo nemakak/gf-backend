@@ -192,3 +192,36 @@ assert.equal(opening.getUTCDate(),25)
 assert.equal(opening.getUTCHours(),0)
 assert.ok(dec.body.open>Date.now())
 console.log('OK: next December opening at Moscow midnight')
+kv.incr=async()=>1
+await Promise.all([1,2].map(()=>wish(42,{slug,action:'like'})))
+assert.equal((await wish(7,{slug,action:'game'})).likes,1)
+const oldBonus=(await get('users',7)).bonus_balance
+await Promise.all([1,2].map(()=>wish(7,{slug,action:'claim'})))
+assert.equal((await get('users',7)).bonus_balance,oldBonus+2)
+const {treePhoto}=await import('../tgcloud/lib/holiday.js')
+const photoMsg={from:{id:42},photo:[{file_unique_id:'a'}]}
+Date.now=()=>Date.UTC(2026,11,27)
+await Promise.all([treePhoto(photoMsg),treePhoto(photoMsg)])
+assert.equal((await wish(42,{action:'game'})).letters,1)
+Date.now=()=>Date.UTC(2026,11,28)
+assert.match(await treePhoto(photoMsg),/уже было/)
+assert.equal((await wish(42,{action:'claim'})).success,false)
+assert.equal((await wish(7,{action:'add',slug:dec.body.slug,text:'а'.repeat(501),shape:1})).success,false)
+assert.equal((await wish(7,{action:'add',slug:dec.body.slug,text:'а'.repeat(500),shape:1})).success,true)
+const join=(id,offset)=>wish(id,{action:'santaJoin',offset,text:'Счастья '+id})
+await Promise.all([join(7,-180),join(42,0)])
+assert.equal((await wish(7,{action:'santa'})).text,undefined)
+Date.now=()=>Date.UTC(2026,11,31,21)
+assert.equal((await wish(7,{action:'santa'})).text,'Счастья 42')
+assert.equal((await wish(42,{action:'santa'})).text,undefined)
+assert.equal((await join(100,0)).success,false)
+await wish(7,{action:'santaReact',reaction:'Спасибо'})
+const notifySanta=(await import('../tgcloud/tasks/santa.js')).default
+let notices=0
+api.sendMessage=async()=>notices++
+await Promise.all([1,2].map(()=>notifySanta({id:7,year:2027})))
+assert.equal(notices,1)
+Date.now=()=>Date.UTC(2027,0,1)
+assert.equal((await wish(42,{action:'santa'})).reaction,'Спасибо')
+Date.now=clock
+console.log('OK: unique likes, word, bonus, photo, 500 chars, anonymous exchange and midnight notification')

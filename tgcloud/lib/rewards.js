@@ -27,7 +27,7 @@ function state(u,rows){
     monthlyEarned,monthlyLimit:20,dailyReward:1,friendReward:2,convertCost:10,claimedToday,canClaim:!claimedToday&&monthlyEarned<20,
     nextClaimAt:new Date(Date.parse(today)+day-10800000).toISOString(),nextUnlock:isFinite(next)?new Date(next).toISOString():null}
 }
-async function credit(tx,u,key,type,amount,meta={}){
+export async function credit(tx,u,key,type,amount,meta={}){
   if(!amount||await tx.get(ledger,key))return
   const created_at=now()
   await tx.put(ledger,key,{id:key,idempotency_key:key,user_id:u.tg_id,amount,meta,type,created_at,available_at:created_at,seen:type!=='earn_friend',expires_at:amount>0?new Date(Date.now()+90*day).toISOString():null})
