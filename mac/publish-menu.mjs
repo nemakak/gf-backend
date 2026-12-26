@@ -12,7 +12,7 @@ export default async function({url,apply}){
   const get=async id=>JSON.parse((await db.get('SELECT value FROM records WHERE id=:id',{':id':id}))?.value||'null')
   if((await get('settings:maintenance'))?.value==='true')return false
   const menu=await api.getChatMenuButton({})
-  if(![url,'https://gf-front-eep8.vercel.app','https://gf-front-eep8.vercel.app/'].includes(menu.web_app?.url))return false
+  if(![url,'https://gf-front-eep8.vercel.app/?v=2','https://gf-front-eep8.vercel.app','https://gf-front-eep8.vercel.app/'].includes(menu.web_app?.url))return false
   const owner=(await db.all("SELECT value FROM records WHERE bucket='users'")).map(x=>JSON.parse(x.value)).find(x=>x.is_admin&&x.username==='nemakak')
   if(!owner)return false
   const chat_id=Number(owner.tg_id)
