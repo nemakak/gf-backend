@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 const sql=new DatabaseSync(':memory:')
 sql.exec('CREATE TABLE records(id TEXT PRIMARY KEY, bucket TEXT NOT NULL,value TEXT NOT NULL,revision INTEGER NOT NULL)')
 globalThis.testDB=Object.fromEntries(['run','get','all'].map(m=>[m,async(s,p={})=>sql.prepare(s)[m](p)]))
-const sdk='export const db=globalThis.testDB,api={},tasks={},kv={},fetch=(...args)=>globalThis.mockFetch(...args)'
+const sdk='export const db=globalThis.testDB,api={},tasks={},kv={incr:async()=>1},fetch=(...args)=>globalThis.mockFetch(...args)'
 registerHooks({resolve(name,ctx,next){return name==='sdk'?{shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(sdk)}:next(name,ctx)}})
 const {default:call}=await import('../tgcloud/endpoints/api.js')
 await import('../tgcloud/handlers/message.js')
@@ -103,7 +103,7 @@ const {pollTryon}=await import('../tgcloud/lib/clothesTryon.js')
 const queue=[]
 tasks.enqueue=async (name,args)=>queue.push(args)
 kv.get=async()=> 'mock'
-kv.incr=async()=>1
+
 await put('products',2,{id:2,is_active:true,name:'Жакет',category:'top',image_url:'https://test.wb.ru/images/1.webp'})
 let submitted=0
 for(const success of [false,true]){
@@ -161,3 +161,26 @@ const garment=garmentPhoto({image_url:'https://spb-basket-cdn-03.geobasket.ru/vo
 assert.equal(garment,'https://gf-images.maxgamingbrawlstars.workers.dev/?url='+encodeURIComponent(backup))
 assert.equal(garmentPhoto({fallback_url:backup.replace('.ru/','.ru.example.org/')}),null)
 console.log('OK: WB garment delivery and host validation')
+
+const day=new Date(Date.now()+10800000).toISOString().slice(0,10)
+assert.equal((await get('fal_budget',day)).used,2)
+const photo='data:image/jpeg;base64,/9j/'+'A'.repeat(48)
+const attempt={requestId:'budget-test-0001',itemId:2,humanImg:photo}
+await put('settings','fal_daily_limit',{value:2})
+const beforeLimit=await balance()
+assert.match((await req('tryon',attempt)).body.error,/Дневной лимит/)
+assert.equal(await balance(),beforeLimit)
+assert.equal(await get('active_tryons',7),null)
+assert.equal(submitted,2)
+assert.equal((await req('auth')).body.first_free_tries,0)
+assert.equal(await balance(),beforeLimit)
+assert.match((await req('tryon',{...attempt,humanImg:photo+'A'.repeat(500000)})).body.error,/слишком большое/)
+assert.ok(!sql.prepare("SELECT 1 FROM records WHERE instr(value,?)>0").get(photo))
+assert.ok(!JSON.stringify(queue).includes(photo))
+kv.incr=async k=>k.startsWith('starts:')?9:1
+assert.match((await req('tryon',attempt)).body.error,/Подожди минуту/)
+kv.incr=async k=>k.startsWith('api:7:')?121:1
+assert.equal((await req('auth')).status,429)
+assert.equal((await req('auth',{},42)).status,200)
+assert.equal(submitted,2)
+console.log('OK: daily cap, balance, welcome, photo privacy and throttling')

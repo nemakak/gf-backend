@@ -1,3 +1,4 @@
+import {kv} from 'sdk'
 import {wishes} from '../lib/wishes.js'
 import {get} from '../lib/store.js'
 import {account,admin,auth,setting} from '../lib/account.js'
@@ -12,6 +13,9 @@ export default async function endpoint(input,ctx){
     const [path,qs='']=String(input?.path||'').split('?')
     const method=input?.method,body=input?.body||{}
     if(!path.startsWith('/api/')||!['GET','POST'].includes(method))return fail(400,'Некорректный запрос')
+    const minute=Math.floor(Date.now()/60000)
+    const hits=await kv.incr('api:'+user.id+':'+minute,1,{ttl:120})
+    if(!Number.isSafeInteger(hits)||hits>120)return fail(429,'Слишком много запросов. Подожди минуту')
     const query=Object.create(null)
     for(const pair of qs.split('&')){
       const [k,v='']=pair.split('=')

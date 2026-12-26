@@ -64,6 +64,14 @@ async function reserve(id, jobId, path, products) {
         sources.push('balance');
       } else return fail(products.length > 1 ? 'Нужно ' + products.length + ' попыток' : 'Нет попыток');
     }
+    // Reserve all steps on the Moscow start date. A failed POST may still be billed.
+    const day = new Date(now + 3 * 3600000).toISOString().slice(0, 10);
+    const config = await get('settings', 'fal_daily_limit');
+    const limit = config == null ? 100 : Number(config.value);
+    const used = (await tx.get('fal_budget', day))?.used ?? 0;
+    if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(used) || used < 0) return unavailable();
+    if (used + products.length > limit) return fail('Дневной лимит сервиса исчерпан. Попробуй после 00:00 МСК');
+    await tx.put('fal_budget', day, { used: used + products.length });
     const job = {
       id, jobId, path, products, sources, urls: [], request: null, subStart: u.sub_started_at,
       expires: now + JOB_TTL * 1000,
@@ -175,12 +183,15 @@ export async function startTryon(id, path, body) {
   const jobId = body.requestId;
   if (!validId(jobId)) return fail('Неверный номер запроса');
   if (await get('tryon_jobs', jobKey(id, jobId))) return tryonStatus(id, jobId);
+  if (body.humanImg?.length > 500000) return fail('Фото слишком большое. Загрузи его заново');
   if (!humanPhoto(body.humanImg)) return fail('Загрузи фото в формате JPEG, PNG или WebP');
   const token = await kv.get('FAL_KEY');
   if (!token || typeof token !== 'string') return unavailable();
   const active = await get('active_tryons', id);
   if (active && active.expires <= Date.now()) await settle(id, active.jobId);
   if (active && active.expires > Date.now()) return active.jobId === jobId ? pending(jobId) : fail('Предыдущая примерка ещё готовится');
+  const starts = await kv.incr('starts:' + id + ':' + Math.floor(Date.now() / 60000), 1, { ttl: 120 });
+  if (!Number.isSafeInteger(starts) || starts > 8) return fail('Слишком много примерок. Подожди минуту');
   const products = await garments(path, body);
   if (!Array.isArray(products)) return products;
   if (await kv.incr('tryon:hour:' + id, products.length, { ttl: 3600 }) > 100) return fail('Лимит примерок за час исчерпан');
