@@ -43,7 +43,7 @@ export async function wishes({user,body:b,method}){
     if(!mine)return fail('Поделиться может владелец')
     const photo=base+'wish-card.jpg'
     const result=await api.savePreparedInlineMessage({user_id:id,allow_user_chats:true,allow_group_chats:true,allow_channel_chats:true,result:{
-      type:'photo',id:slug,photo_url:photo,thumbnail_url:photo,caption:'Тебя приглашают на ёлку желаний · Style Room',
+      type:'photo',id:slug,photo_url:photo,thumbnail_url:photo,caption:'Тебя приглашают на ёлку желаний · GF Style Room',
       reply_markup:{inline_keyboard:[[{text:'Открыть ёлку',url:link(slug)}]]}
     }})
     return {success:true,prepared:result.id}
