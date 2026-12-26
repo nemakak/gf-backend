@@ -155,3 +155,9 @@ await wish(7,{slug,action:'report',n:1})
 assert.equal((await wish(7,{slug})).toys[0].hidden,true)
 Date.now=clock
 console.log('OK: sealed wishes, anonymous authors, deduplication, pagination, reports')
+const {garmentPhoto}=await import('../tgcloud/lib/clothesProducts.js')
+const backup='https://basket-16.wbbasket.ru/vol2439/part243969/243969634/images/big/1.webp'
+const garment=garmentPhoto({image_url:'https://spb-basket-cdn-03.geobasket.ru/vol2439/part243969/243969634/images/hq/1.webp',fallback_url:backup})
+assert.equal(garment,'https://gf-images.maxgamingbrawlstars.workers.dev/?url='+encodeURIComponent(backup))
+assert.equal(garmentPhoto({fallback_url:backup.replace('.ru/','.ru.example.org/')}),null)
+console.log('OK: WB garment delivery and host validation')

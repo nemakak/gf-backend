@@ -91,6 +91,11 @@ function wbImages(wb) {
 }
 
 export function garmentPhoto(product) {
+  // The regional HQ URL may redirect or time out outside WB. Proxy only public garment images.
+  const backup = product.fallback_url;
+  if (typeof backup === 'string' && /^https:\/\/basket-\d+\.wbbasket\.ru\/vol\d+\/part\d+\/\d+\/images\/[a-z0-9]+\/\d+\.webp$/i.test(backup)) {
+    return 'https://gf-images.maxgamingbrawlstars.workers.dev/?url=' + encodeURIComponent(backup);
+  }
   for (const url of [product.image_url, product.fallback_url]) {
     if (typeof url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)+(?:geobasket|wbbasket|wildberries|wb)\.ru\/[a-z0-9/_.-]+$/i.test(url)) {
       return /\/images\/[a-z0-9]+$/i.test(url) ? url + '/1.webp' : url;
