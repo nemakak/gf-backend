@@ -225,3 +225,19 @@ Date.now=()=>Date.UTC(2027,0,1)
 assert.equal((await wish(42,{action:'santa'})).reaction,'Спасибо')
 Date.now=clock
 console.log('OK: unique likes, word, bonus, photo, 500 chars, anonymous exchange and midnight notification')
+const adminMessage=(await import('../tgcloud/handlers/message.js')).default
+const replies=[]
+api.sendMessage=async result=>replies.push(result)
+const command=(id,type='private')=>adminMessage({from:{id},chat:{type},text:'/admin'})
+await put('users',601,{tg_id:601,is_admin:true})
+await put('users',602,{tg_id:602,is_admin:true,is_banned:true})
+await command(601,'group')
+assert.equal(replies.length,0)
+for(const id of [602,603]){
+  await command(id)
+  assert.equal(replies.pop().text,'Нет доступа')
+}
+await command(601)
+assert.equal(replies.pop().reply_markup.inline_keyboard[0][0].web_app.url,'https://app8657056616.tgcloud.ai/?admin=1')
+assert.equal((await req('admin/users-list',{},601)).status,200)
+console.log('OK: /admin roles, private chat, app URL and admin list')

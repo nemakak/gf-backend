@@ -23,9 +23,15 @@ export default async function handle(message){
   }
   if(cmd==='/terms')return send(await setting('terms')||'Перед покупкой уточни условия через /support.')
   if(cmd==='/privacy')return send('Фото для примерки передаются в FAL. Для вопросов о данных напиши /support.')
-  if(cmd==='/admin'&&(await get('users',id))?.is_admin===true){
+  if(cmd==='/admin'||cmd.toLowerCase()==='/admin@gfstyleroom_bot'){
+    const owner=await get('users',id)
+    if(owner?.is_admin!==true||owner.is_banned)return send('Нет доступа')
     const tickets=await list('support')
-    return send('Пользователей '+(await list('users')).length+' · Обращений '+tickets.length+'\n'+tickets.slice(-5).map(x=>x.tg_id+' '+x.text.slice(0,200)).join('\n'))
+    const summary='GF Style Room · Управление\nПользователей '+(await list('users')).length+' · Обращений '+tickets.length
+    const recent=tickets.slice(-5).map(x=>x.tg_id+' '+String(x.text||'').slice(0,200))
+    return send([summary,...recent].join('\n'),{reply_markup:{inline_keyboard:[[
+      {text:'Открыть админку',web_app:{url:'https://app8657056616.tgcloud.ai/?admin=1'}}
+    ]]}})
   }
   const link=await setting('app_url')
   return send('ИИ Примерочная · Открой мини-приложение, выбери образ и загрузи фото.',link?{reply_markup:{inline_keyboard:[[{text:'Открыть примерочную',web_app:{url:link}}]]}}:{})
